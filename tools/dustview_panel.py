@@ -20,7 +20,8 @@ VIEW_LABELS = (('natural', 'Natural'), ('height', 'Height'), ('water depth', 'Wa
                ('unexplained changes', 'Unexplained changes (live)'), ('engine texture', 'Engine texture:'))
 TOOL_LABELS = (('inspect', 'View (drag pans, wheel zooms; click a totem: village on / off)'), ('water', 'Water'),
                ('sand', 'Sand (soft ground)'), ('rock', 'Rock (hard ground)'), ('lava', 'Lava'),
-               ('spring', 'Spring (water source)'), ('drain', 'Water drain'), ('vent', 'Lava vent'), ('lava drain', 'Lava drain'))
+               ('spring', 'Spring (water source)'), ('drain', 'Water drain'), ('vent', 'Lava vent'), ('lava drain', 'Lava drain'),
+               ('totem', 'Totem (left places one with a village, right removes, middle: village on / off)'))
 EMPTY_MAP = 'New (the level as shipped, no villages)'
 SPEED_LABELS = ((1, '1x'), (2, '2x'), (4, '4x'), (0, 'max'))
 

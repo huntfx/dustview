@@ -766,6 +766,8 @@ class ModelSource(Source):
             self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
         if schedule is not None:
             schedule.villages = lambda t: sum(1 for x in self.totems if x.get('built'))
+            schedule.totems = lambda: self.totems    # statue conditions (script_conditions)
+            schedule.fire = self._any_fire           # NoFireOnMap
         threading.Thread(target=self._loop, daemon=True).start()
 
     GAME_RATE = 31.0                             # the game's ticks per second
@@ -809,6 +811,9 @@ class ModelSource(Source):
                 self._tree_bursts()                  # fire trees ending their burning phase light their neighbours
             if sch is not None and sch.brush_calls and TERRAFORM_STEP != 'off':
                 self._terraform(G, sch.brush_calls)
+            if sch is not None and sch.cracks and TERRAFORM_STEP != 'off':
+                if sch.apply_grid(G):                # script cracks (ground written directly, as the game)
+                    self._helper_holds = None        # the helper's copy of the ground is now stale
             if sch is not None:
                 if SOURCE_STEP != 'off':
                     sch.write_back(srcs)
@@ -867,6 +872,8 @@ class ModelSource(Source):
         """The source (active or switched off) whose centre is nearest (row, col), within its radius + reach."""
         best, bd = None, None
         for s in list(self.sources) + list(self.off_sources):
+            if s.get('kind') == 'rain':                # map-wide script rain: not a source to pick
+                continue
             d = ((s['row'] - row) ** 2 + (s['col'] - col) ** 2) ** 0.5
             if d <= s['radius'] + reach and (bd is None or d < bd):
                 best, bd = s, d
@@ -908,6 +915,7 @@ class ModelSource(Source):
         fluid, mods, reps = FLUID_STEP, SOURCE_STEP, self.other_modifiers
         if VILLAGE_REPEL_RULE:                   # villages repel only while threatened (10 s episodes, pulses)
             vr = self.__dict__.setdefault('village_repels', dustsim.VillageRepels(self.GAME_RATE))
+            vr.forced = self.schedule.forced_songs() if self.schedule is not None else set()
             ex = getattr(self, 'extra', None)    # grid component 6: burning plants for the lava song
             reps = vr.entries(self.G, reps, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
         if fluid == 'off':                       # fresh arrays: published frames keep the old ones
@@ -1127,7 +1135,7 @@ class ModelSource(Source):
         if self.schedule is not None:
             sch = self.schedule
             last = sch.events[-1] if sch.events else None
-            extra = ' | level time %.0fs, border %.2f%s' % (sch.time, sch.border_level, (' | last script event at %.0fs: %s' % (last[0], last[1][:70])) if last else '')
+            extra = ' | level time %.0fs, border %.2f%s%s' % (sch.time, sch.border_level, ' | raining' if sch.rain_sources else '', (' | last script event at %.0fs: %s' % (last[0], last[1][:70])) if last else '')
         note = getattr(self, 'progress_note', '')
         vil = (' | villages %d/%d%s (click a totem: village on/off)' % (sum(1 for t in self.totems if t.get('built')), len(self.totems),
                                                                (', from ' + note) if note else '')) if self.totems else ''
@@ -1148,6 +1156,34 @@ class ModelSource(Source):
         self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
         if self.schedule is not None:
             self.schedule.villages = lambda t: sum(1 for x in self.totems if x.get('built'))
+            self.schedule.totems = lambda: self.totems
+
+    def _any_fire(self):
+        """True if any plant burns (grid component 6 bit 0x40, as dustsim.VillageRepels' fire test); None
+        without plant layers."""
+        ex = self.extra
+        if ex is None or len(ex) <= 6:
+            return None
+        return bool((np.asarray(ex[6]).view(np.uint32) & 0x40).any())
+
+    def add_totem(self, col, row):
+        """Place a totem with a village (Edit tab, Totem tool; for Story 13, where the player makes the
+        statues: its script asks for villages on StatueId 0-3, numbered in the order they were made in the one
+        save checked, findings/script-conditions.md). Takes the lowest free StatueId; repels water like every
+        village here (with_knowledge). Returns the totem, or None when 4 already exist."""
+        used = {x.get('statue_id', x.get('power')) for x in self.totems}
+        free = [i for i in range(4) if i not in used]
+        if not free:
+            return None
+        t = dict(index=-1 - len(self.totems), id='placed%d' % free[0], col=int(col), row=int(row), statue_id=free[0],
+                 power=free[0], built=True, water=SONG_RADIUS['water'], lava=0.0, placed=True)
+        self.totems = self.totems + [t]          # a new list: the panel and the script see it at once
+        self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
+        return t
+
+    def remove_totem(self, t):
+        self.totems = [x for x in self.totems if x is not t]
+        self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
 
     def toggle_totem(self, t):
         """Build / remove the village at totem t. Its songs (from the save or the live game) are kept and
@@ -2063,6 +2099,30 @@ class App:
         on = self.src.toggle_source(s)
         self.say('%s switched %s' % (self._source_name(s), 'on' if on else 'off'))
 
+    def place_totem(self, e):
+        cell = self._model_cell(e)
+        if cell is None:
+            return
+        t = self.src.add_totem(cell[1], cell[0])
+        if t is None:
+            self.say('this level already has 4 totems (right-click removes the nearest one)')
+        else:
+            self.say('placed totem with a village at col %d, row %d (StatueId %d)' % (t['col'], t['row'], t['statue_id']))
+        self.dirty = True
+
+    def remove_totem(self, e):
+        cell = self._model_cell(e)
+        if cell is None or not self.src.totems:
+            return
+        r, c = cell
+        t = min(self.src.totems, key=lambda t: (t['row'] - r) ** 2 + (t['col'] - c) ** 2)
+        if (t['row'] - r) ** 2 + (t['col'] - c) ** 2 > 64:
+            self.say('no totem within 8 cells')
+            return
+        self.src.remove_totem(t)
+        self.say('removed totem at col %d, row %d' % (t['col'], t['row']))
+        self.dirty = True
+
     def clear_placed(self):
         if self.is_model():
             self.src.clear_placed()
@@ -2074,6 +2134,10 @@ class App:
             return
         if self.tool in EMITTER_TOOLS:           # right button: remove the nearest source
             self.remove_emitter(e)
+            return
+        if self.tool == 'totem':                 # right button: remove the nearest totem
+            if self.is_model():
+                self.remove_totem(e)
             return
         if self.tool == 'inspect':
             return
@@ -2406,6 +2470,8 @@ class App:
             self.start_paint(e, +1)
         elif self.tool in EMITTER_TOOLS and not e.state & CONTROL:
             self.place_emitter(e)
+        elif self.tool == 'totem' and not e.state & CONTROL and self.is_model():
+            self.place_totem(e)
         else:
             self.start_drag(e)
 
@@ -2427,6 +2493,8 @@ class App:
             self.start_paint(e, 'smooth')
         elif self.tool in EMITTER_TOOLS:
             self.toggle_emitter(e)
+        elif self.tool == 'totem':               # middle button: village on / off
+            self.on_click(e)
         else:
             self.start_drag(e)
 
@@ -2575,6 +2643,8 @@ class App:
                 cx, cy, r = *self.to_px(y, x), max(3, (s['radius'] + 1.5) * k)
                 marks.append((cx, cy, r, (110, 110, 110), ('*' if s.get('placed') else '') + 'off'))
             for s in sources:
+                if s.get('kind') == 'rain':        # the script's GlobalRain covers the whole map: status line only
+                    continue
                 y, x = self.cell_to_disp[int(s['row']), int(s['col'])]
                 cx, cy, r = *self.to_px(y, x), max(3, (s['radius'] + 1.5) * k)
                 if s['rate'] < 0:          # drains: dark red = lava drain, violet = water drain

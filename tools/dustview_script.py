@@ -75,10 +75,25 @@ def _cond_state(sch, st):
             v = sch.population(t)
             return 'population %d %s %d' % (v, '>=' if n == 'Population' else '<', c['population']), \
                 (v >= c['population']) if n == 'Population' else (v < c['population'])
-        v = sch.conditions.get(n, False)
-        return n + ('' if n in sch.conditions else ' (not modelled: false)'), bool(v(t) if callable(v) else v)
+        if n in sch.conditions:
+            v = sch.conditions[n]
+            return n, bool(v(t) if callable(v) else v)
+        import script_conditions as sc             # statue / player-action conditions (copy of its memory: no side effects)
+        state = dict(totems=sch.totems(), villages=sch.villages(t), population=sch.population(t),
+                     vegetation=sch.vegetation(t), fire=sch.fire(), flags=sch.flags,
+                     cinematics_ended=sch.cinematics_ended)
+        v = sc.evaluate(c, state, dict(st.get('mem') or {}), 0.0)
+        return sc.describe(c) + (' (unknown here: false)' if v is None else ''), bool(v)
     except Exception:
         return n, False
+
+
+# Conditions that come from the player's actions (findings/script-conditions.md); ticking one sets the
+# flag in LevelSchedule.flags. Knowledge ids are the song classes (10400009 repel water, 1040000A repel lava).
+PLAYER_FLAGS = (('RitualCalled', 'Final ritual called (Story 13)'),
+                ('IsMigrationDoorOpen', 'Migration door open (Story 5)'),
+                ('Knowledge:10400009', 'Knowledge learned: repel water'),
+                ('Knowledge:1040000A', 'Knowledge learned: repel lava'))
 
 
 class ScriptTab:
@@ -95,6 +110,13 @@ class ScriptTab:
         self.show_noise = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text='Show tutorial / UI events', variable=self.show_noise, takefocus=False,
                         command=self.refresh).pack(anchor='w')
+        acts = ttk.LabelFrame(f, text='Player actions (script conditions)')
+        acts.pack(fill='x', pady=(4, 0))
+        self.flag_vars = {}
+        for flag, text in PLAYER_FLAGS:
+            v = self.flag_vars[flag] = tk.BooleanVar(value=False)
+            ttk.Checkbutton(acts, text=text, variable=v, takefocus=False,
+                            command=lambda flag=flag, v=v: self._set_flag(flag, v.get())).pack(anchor='w')
         self.tree = ttk.Treeview(f, columns=('when',), height=14, selectmode='browse', takefocus=False)
         self.tree.heading('#0', text='Event')
         self.tree.heading('when', text='When')
@@ -122,6 +144,13 @@ class ScriptTab:
         ttk.Label(f, textvariable=self.preview_text, wraplength=250, justify='left', foreground='#555').pack(fill='x')
         ttk.Label(f, text='Double-click an event with a place to centre the map on it.', wraplength=250,
                   foreground='#666').pack(fill='x', pady=(4, 0))
+
+    def _set_flag(self, flag, on):
+        sch = self._schedule()
+        if sch is None:
+            return
+        (sch.flags.add if on else sch.flags.discard)(flag)
+        self.refresh()
 
     # ---------------------------------------------------------------- data
     def _schedule(self):
@@ -152,6 +181,9 @@ class ScriptTab:
                               'from the live game has no script.)')
             self._draw_preview()
             return
+        for flag, v in self.flag_vars.items():     # follow the schedule (a new level starts with none)
+            if v.get() != (flag in sch.flags):
+                v.set(flag in sch.flags)
         try:
             self._fill(sch)
         except (RuntimeError, KeyError, IndexError, AttributeError):

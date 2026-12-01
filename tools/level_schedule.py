@@ -14,7 +14,10 @@ What is modelled:
   with the settings, moves it if a cell is given; after Duration >= 0 seconds switches it off), Tide
   (the border sea level cycle), Wave and Tsunami (edge profiles from the wave table, applied to the grid
   with dustsim.apply_edges), TerraForming (terrain brushes over time, tools/terraform.py: `brush_calls`
-  each tick), Sequence; everything else is logged as an event only;
+  each tick), Sequence, VolcanoChange* (tools/volcano.py: each volcano's phase cycle, its lava as a source,
+  crater / ash brushes added to `brush_calls`), Cinematic (counted as ended after its Duration, for the
+  CinematicEnd condition); everything else is logged as an event only;
+- statue / player-action conditions through tools/script_conditions.py (`totems`, `flags`);
 - generators: mode 0 off, 1/2 on, 3 sphere-power only (off here); a generator switched on fades in over
   100 ticks; stored height and height mode are carried for the bury rule (dustsim.bury_activity); a
   script move of a height-mode-0 generator resets its stored height to the ground there (if `ground`
@@ -35,6 +38,7 @@ INGAME = os.path.join(ss.INSTALL, 'DUST', 'DustSave', 'Ingame')
 TYPETEST = {'<=': lambda a, b: a <= b, '<': lambda a, b: a < b, '==': lambda a, b: a == b,
             '>': lambda a, b: a > b, '>=': lambda a, b: a >= b}
 FADE_TICKS = 100
+VOLCANO_STATES = {1: 'eruptive (lava)', 2: 'sleeping', 3: 'warning (10 s)', 4: 'explosive (crater, bombs, ash)'}
 SIDE = {2: 0, 4: 1, 6: 2, 8: 3}                          # effect Direction -> wave manager edge (dustai jump tables)
 _WAVE_TABLE = None
 
@@ -123,6 +127,11 @@ class LevelSchedule:
         self.population = population or (lambda t: 0)      # number of humans (dustai counts type 0x10080001)
         self.vegetation = vegetation or (lambda t: 0)      # cells covered by the counted plant species
         self.conditions = conditions or {}
+        self.totems = lambda: []                          # statues as DustView keeps them (script_conditions)
+        self.flags = set()                                # player actions: 'RitualCalled', 'IsMigrationDoorOpen', 'Knowledge:<id>'
+        self.cinematics_ended = set()                     # CinematicIDs whose Cinematic effect has run its Duration
+        self.cinematics = []                              # running cinematics: [id, seconds left]
+        self.fire = lambda: None                          # True if anything burns (NoFireOnMap); None = unknown
         self.rng = random.Random(seed)
         self.time = 0.0
         self.active = []                                  # running effects: dict(effect, timer, target)
@@ -138,6 +147,12 @@ class LevelSchedule:
         self.brush_calls = []                             # this tick's terrain brushes (terraform.BrushCall)
         self.frame_clock = 0.0                            # the game's frame clock (brushes run per frame = per tick)
         self.lists = [self.root]
+        import volcano                                    # volcanoes (tools/volcano.py, findings/volcanoes.md)
+        self.volcanoes = volcano.volcanoes_from_level(u, lay(0), seed=seed)
+        self.volcano_sources = []                         # this frame's lava from the volcanoes
+        self.rains, self.rain_sources = [], []            # GlobalRain effects (tools/script_effects.py), this tick's rain
+        self.cracks = []                                  # running Crack effects: ground writes, apply_grid(G) after the step
+        self.repel_triggers = []                          # running RepelTrigger effects (forced_songs)
 
     # ---------------------------------------------------------------- conditions
     def _cond_start(self, c):
@@ -161,8 +176,14 @@ class LevelSchedule:
             return self.population(t) >= c['population']
         if name == 'PopulationUnder' and 'population' in c:
             return self.population(t) < c['population']
-        v = self.conditions.get(name, False)
-        return bool(v(t) if callable(v) else v)
+        if name in self.conditions:
+            v = self.conditions[name]
+            return bool(v(t) if callable(v) else v)
+        import script_conditions
+        state = dict(totems=self.totems(), villages=self.villages(t), population=self.population(t),
+                     vegetation=self.vegetation(t), fire=self.fire(), flags=self.flags,
+                     cinematics_ended=self.cinematics_ended)
+        return bool(script_conditions.evaluate(c, state, st.setdefault('mem', {}), dt))
 
     # ---------------------------------------------------------------- effects
     def _log(self, text):
@@ -231,6 +252,41 @@ class LevelSchedule:
                 f['col'], f['row'], f['brush'], 'absolute' if f['mode'] else 'relative', 'add' if f['op'] else 'subtract',
                 f['start_size'], f['end_size'], f['duration'], f['curve']))
             return
+        if name.startswith('VolcanoChange'):
+            v = next((v for v in self.volcanoes if v.id == e.get('target')), None)
+            if v is None:
+                self._log('%s: volcano %s not in the level' % (name, e.get('target')))
+                return
+            v.apply_effect(e)
+            self._log('volcano %s: %s %s' % (v.id, name[13:], ('phase %d -> %gs' % (e['phase'], e['phase_duration']))
+                                             if 'phase_duration' in e else e.get('phase', e.get('value', ''))))
+            return
+        if name in ('GlobalRain', 'Crack', 'RepelTrigger'):
+            import script_effects
+            if name == 'Crack' and ground is None:
+                self._log('Crack (needs the ground: not simulated without a grid)')
+                return
+            obj = script_effects.make_effect(e, None if ground is None else dict(T=ground), self.rng)
+            if obj is None:
+                self._log('%s (not simulated)' % ss.describe_effect(e, []))
+                return
+            {'GlobalRain': self.rains, 'Crack': self.cracks, 'RepelTrigger': self.repel_triggers}[name].append(obj)
+            if name == 'GlobalRain':
+                self._log('GlobalRain: %g water per cell per second, sediment %g, for %gs' % (obj.quantity, obj.sediment, obj.duration))
+            elif name == 'Crack':
+                self._log('Crack at col %s row %s' % (e.get('col'), e.get('row')))
+            else:
+                self._log('RepelTrigger: %s song of every village forced on for %gs' % (obj.kind, obj.duration))
+            return
+        if name == 'Cinematic':                           # no cinematics here: count it as ended after its Duration
+            import script_conditions
+            cid = script_conditions.cinematic_id(e)
+            length = script_conditions.CINEMATIC_LENGTHS.get(cid, max(e.get('duration', 0.0), 0.0))
+            if cid is not None:
+                self.cinematics.append([cid, length])
+            self._log('Cinematic %s (counted as ended after %gs%s)' % (
+                cid, length, '' if cid in script_conditions.CINEMATIC_LENGTHS else ", the effect's Duration: length not measured"))
+            return
         self._log('%s (not simulated)' % ss.describe_effect(e, []))
 
     def _tick_effects(self, dt):
@@ -272,7 +328,9 @@ class LevelSchedule:
     def _tick_list(self, lst, dt, ground):
         if not lst.playing:
             return
-        if lst.duration >= 0 and lst.t >= lst.duration:
+        # The level's top list never ends: Story 9 and every challenge map store Duration 0 there (the
+        # others -1) and their scripts still run in play.
+        if lst is not self.root and lst.duration >= 0 and lst.t >= lst.duration:
             if lst.loops:
                 lst.restart()
             else:
@@ -300,15 +358,29 @@ class LevelSchedule:
             self._tick_list(lst, dt, ground)
         self.lists = [l for l in self.lists if l.playing or l is self.root]
         self._tick_effects(dt)
+        for c in self.cinematics:
+            c[1] -= dt
+            if c[1] <= 0:
+                self.cinematics_ended.add(c[0])
+        self.cinematics = [c for c in self.cinematics if c[1] > 0]
         self._tick_tide(dt)
         self._tick_waves(dt)
-        self._tick_terraforms(dt)
+        self._tick_terraforms(dt, ground)
+        self.rain_sources = []
+        for k, r in enumerate(self.rains):
+            src = r.frame(dt)
+            if src is not None:
+                self.rain_sources.append(dict(src, z=0.0, height_mode=2, bury_threshold=5.0, index=-2000 - k))
+        self.rains = [r for r in self.rains if not r.done]
+        for r in self.repel_triggers:
+            r.frame(dt)
+        self.repel_triggers = [r for r in self.repel_triggers if not r.done]
         for g in list(self.gens.values()) + self.spawned:
             if g.on() and g.fade < FADE_TICKS:
                 g.fade += 1
         self.time += dt
 
-    def _tick_terraforms(self, dt):
+    def _tick_terraforms(self, dt, ground=None):
         """This tick's brush calls: one per running TerraForming effect for every game frame in the tick (the
         brushes run per frame; the game steps the simulation once per frame, so at dt = terraform.FRAME this
         is one call per effect per tick)."""
@@ -322,6 +394,15 @@ class LevelSchedule:
                 if c is not None:
                     self.brush_calls.append(c)
             self.terraforms = [tf for tf in self.terraforms if not tf.done]
+            vs = []                                       # volcanoes: lava source + crater / ash brushes per frame
+            for v in self.volcanoes:
+                before = v.state
+                srcs, brushes = v.frame(terraform.FRAME, None if ground is None else dict(T=ground), apply=False)
+                vs += srcs
+                self.brush_calls += brushes
+                if v.state != before:
+                    self._log('volcano %s: %s' % (v.id, VOLCANO_STATES.get(v.state, v.state)))
+            self.volcano_sources = vs
 
     # ---------------------------------------------------------------- resuming a player's save
     def resume_from(self, save, ground=None):
@@ -359,9 +440,19 @@ class LevelSchedule:
                         self.lists.append(sub)
         load(self.root, sroot)
         self.time = max(sroot['timer'], 0.0)
+        import volcano                                 # the save holds each volcano's phase, timers and factors
+        saved = volcano.volcanoes_from_level(u, ground)
+        if saved:
+            self.volcanoes = saved
         running = lambda e: e.get('timer', -1) >= 0 and (e.get('duration', -1) < 0 or e['timer'] < e['duration'])
         for vt, e in sorted(fired, key=lambda x: x[0]):
             name, timer = e['name'], e.get('timer', -1)
+            if name == 'Cinematic':                    # played before the save: counts as ended
+                import script_conditions
+                cid = script_conditions.cinematic_id(e)
+                if cid is not None:
+                    self.cinematics_ended.add(cid)
+                continue
             if name == 'FluidGenerator':
                 g = self._target(e)
                 if g is None:
@@ -430,7 +521,23 @@ class LevelSchedule:
         self.waves = keep
 
     def sources(self):
-        return [g.as_source() for g in list(self.gens.values()) + self.spawned if g.on() and g.rate != 0]
+        return [g.as_source() for g in list(self.gens.values()) + self.spawned if g.on() and g.rate != 0] +             [dict(s) for s in self.volcano_sources] + [dict(s) for s in self.rain_sources]
+
+    def forced_songs(self):
+        """Village songs a running RepelTrigger forces on ({'water'} / {'lava'}; dustsim.VillageRepels.forced)."""
+        out = set()
+        for r in self.repel_triggers:
+            out |= r.forced
+        return out
+
+    def apply_grid(self, G):
+        """Ground writes of running Crack effects on G in place (after the water step, like the brushes).
+        Returns True if anything changed."""
+        changed = False
+        for c in self.cracks:
+            changed = bool(c.frame(1 / 31, G)) or changed
+        self.cracks = [c for c in self.cracks if not c.done]
+        return changed
 
 
 def parse_villages(spec):

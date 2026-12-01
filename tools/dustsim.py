@@ -779,6 +779,7 @@ class VillageRepels:
 
     def __init__(self, rate=31.0):
         self.rate, self.state, self.threat = rate, {}, {}
+        self.forced = set()     # songs forced on regardless of threat ('water' / 'lava'): the script's RepelTrigger
 
     @staticmethod
     def _cell(col, row, ang, dist):
@@ -830,7 +831,7 @@ class VillageRepels:
             st = self.state.get(key)
             running = st is not None and tick < st['end']
             col, row = int(round(e['col'])), int(round(e['row']))
-            hit = self._hits(G, col, row, kind, ang, st['size'] if running else None, fire)
+            hit = kind in self.forced or self._hits(G, col, row, kind, ang, st['size'] if running else None, fire)
             age = 0.0 if hit else self.threat.get(key, 1e9) + dt
             self.threat[key] = age
             if not running:

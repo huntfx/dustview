@@ -48,6 +48,10 @@ END = bytes.fromhex('87654321')
 MODES = {0: 'off', 1: 'in game', 2: 'in game + sandbox', 3: 'sphere power only'}
 HEIGHT_MODES = {0: 'fixed, buriable', 1: 'surface + offset', 2: 'on surface, never buried'}
 TYPETEST = {-2: '<=', -1: '<', 0: '==', 1: '>', 2: '>='}
+# Crack effect settings after PosX / PosY, in stored order (dustai serializer 0x100A35C0; world units / degrees / per frame)
+CRACK_FIELDS = ('length', 'direction', 'width', 'bottom_width', 'noise_width', 'depth', 'spreading_speed',
+                'deepening_speed', 'progression_speed', 'random_width', 'random_depth', 'random_spreading_speed',
+                'zigzag_amplitude', 'zigzag_min', 'zigzag_max')
 
 
 def u32(u, o): return struct.unpack_from('>I', u, o)[0]
@@ -169,9 +173,11 @@ def statues(u):
         _, _, q = block(u, q)                               # [0]
         w1026, power, w3 = struct.unpack_from('>3I', u, q)
         height = f32(u, q + 12)
+        # `power` is the statue's StatueId (0-3, unique per level; the index the script's statue
+        # conditions use, memory +0x210; findings/script-conditions.md); the old name is kept for callers.
         out.append(dict(index=index, cls=cls, id=handle_id(cls, index, serial), world=(x, y, z),
                         col=int(256 + x * 2 / 3), row=int(256 + y * 2 / 3), height=height, power=power,
-                        w1026=w1026, w3=w3))
+                        statue_id=power, w1026=w1026, w3=w3))
     return out
 
 
@@ -281,6 +287,64 @@ def bang_trees(u):
             out.append(t)
         i = u.find(BANG_TREE_TAG, i + 1)
     return out
+
+
+# ---------------------------------------------------------------- volcanoes
+VOLCANO_MANAGER = re.compile(re.escape(struct.pack('>2I', 0x10020005, 28) + BEG + bytes(4)) + b'....' +
+                             re.escape(struct.pack('>I', 511)), re.S)
+VOLCANO_STATES = {0: 'none', 1: 'eruptive', 2: 'sleeping', 3: 'warning', 4: 'explosive'}
+
+
+def volcanoes(u):
+    """The level's volcanoes (dustai DustAi::Volcano, a FluidGenerator subclass; manager 0x10020005, entries
+    0x20020005 of 320 bytes, read 2026-11-27, findings/volcanoes.md). The entry is the generator layout
+    (handle block, world position, ...) ending in 28 words: the 11 generator settings words (as in
+    generators()), then the volcano's own fields in the order of its save writer (dustai 0x10079820):
+    f32 time between explosions (+0x2B8), u32 state (+0x2BC: 1 eruptive, 2 sleeping, 3 warning, 4 explosive),
+    f32 state timer (+0x2C4), u32 bombs left to throw (+0x2C8), f32 bomb timer (+0x2CC), then f32 sleeping /
+    explosive / eruptive phase durations (+0x240 / +0x254 / +0x22C), f32 quantity factor (+0x224),
+    temperature factor (+0x228), crater depth factor (+0x2AC), crater radius factor (+0x2B0), current height
+    (+0x220), u32 min / max bombs (+0x284 / +0x288), f32 ashes radius (+0x294, world units), ashes brush
+    strength (+0x290). Script targets (e.g. "355000AC") are their handles."""
+    for m in VOLCANO_MANAGER.finditer(u):
+        try:
+            _, _, p = block(u, m.start() + 4)
+            c, e, _ = block(u, p)
+            items = counted(u, c + 8)[0]
+        except (ValueError, struct.error):
+            continue
+        out = []
+        for oc, oe in items:
+            ic, ie, _ = block(u, oc)
+            if u32(u, ic) != 0x20020005:
+                break
+            hc, _, q = block(u, ic + 4)
+            _, cls, index, serial = struct.unpack_from('>4I', u, hc)
+            pc, _, _ = block(u, q)
+            x, y, z = struct.unpack_from('>3f', u, pc)
+            s = ie - 112
+            w0, w1, w2 = struct.unpack_from('>3I', u, s)
+            height = f32(u, s + 12)
+            mode, size, temp, sed = struct.unpack_from('>4I', u, s + 16)
+            rate, f10 = struct.unpack_from('>2f', u, s + 32)
+            v = s + 44
+            tbe, state, timer, bombs, btimer = struct.unpack_from('>fIfIf', u, v)
+            (sleep_d, expl_d, erupt_d, qf, tf, cdf, crf, cur_h) = struct.unpack_from('>8f', u, v + 20)
+            bmin, bmax = struct.unpack_from('>2I', u, v + 52)
+            ash_r, ash_s = struct.unpack_from('>2f', u, v + 60)
+            out.append(dict(index=index, cls=cls, id=handle_id(cls, index, serial), world=(x, y, z),
+                            col=int(256 + x * 2 / 3), row=int(256 + y * 2 / 3), height=height, height_mode=w2,
+                            mode=mode, size=size, radius=size / 2, temperature_editor=temp, sediment=sed / 100,
+                            rate=rate, f10=f10, time_between_explosions=tbe, state=state,
+                            state_name=VOLCANO_STATES.get(state, str(state)), state_timer=timer,
+                            bombs_left=bombs, bomb_timer=btimer, sleeping_duration=sleep_d,
+                            explosive_duration=expl_d, eruptive_duration=erupt_d, quantity_factor=qf,
+                            temperature_factor=tf, crater_depth_factor=cdf, crater_radius_factor=crf,
+                            current_height=cur_h, bombs_min=bmin, bombs_max=bmax, ashes_radius=ash_r,
+                            ashes_strength=ash_s, offset=s))
+        if out:
+            return out
+    return []
 
 
 def _entry_start(u, tag):
@@ -444,6 +508,30 @@ def condition(u, a, b):
         d.update(cells=u32(u, q + 8), keep_evaluated=u32(u, q + 12))
     elif name in ('Population', 'PopulationUnder') and b - q >= 12:
         d.update(population=u32(u, q + 8))
+    # Statue / village / player-action conditions (findings/script-conditions.md; field names from each
+    # class's loader in dustai, e.g. VillageNbOnStatue 0x1009D9A0: NumberMin, StatueId)
+    elif name == 'VillageNbOnStatue' and b - q >= 16:
+        d.update(number_min=u32(u, q + 8), statue=u32(u, q + 12))
+    elif name in ('VillageIsNotBuild', 'VillageIsNotBuildAndNotGhostLOL') and b - q >= 12:
+        d.update(statue=u32(u, q + 8))
+    elif name == 'VillageHasPower' and b - q >= 12:
+        sh, r = utf16(u, q + 8)                         # statue handle, power type id (both hex strings)
+        d.update(statue_handle=sh, power=utf16(u, r)[0])
+    elif name == 'VillageHasNoPower' and b - q >= 16:
+        d.update(statue=u32(u, q + 8), power=utf16(u, q + 12)[0])
+    elif name == 'KnowledgeAcquired' and b - q >= 12:
+        d.update(knowledge=utf16(u, q + 8)[0])
+    elif name == 'CinematicEnd' and b - q >= 12:
+        d.update(cinematic=i32(u, q + 8))
+    elif name == 'RitualCalled' and b - q >= 12:
+        d.update(is_launched=u32(u, q + 8))
+    elif name == 'CountVillageWarnings' and b - q >= 12:
+        sh, r = utf16(u, q + 8)
+        d.update(statue_handle=sh, warning_type=u32(u, r), warning_count=u32(u, r + 4))
+    elif name == 'VillageWasNotMoved' and b - q >= 16:
+        d.update(timer=f32(u, q + 8), statue_handle=utf16(u, q + 12)[0])
+    elif name == 'PathIsClear' and b - q >= 24:
+        d.update(start=(u32(u, q + 8), u32(u, q + 12)), end=(u32(u, q + 16), u32(u, q + 20)))
     return d
 
 
@@ -467,6 +555,27 @@ def effect(u, a, b):
         d.update(template=u32(u, q + 12), direction=u32(u, q + 16), amplitude=f32(u, q + 20), cycle=u32(u, q + 24), cycle_duration=f32(u, q + 28))
     elif name == 'Tide' and b - q >= 28:
         d.update(amplitude=f32(u, q + 12), high_duration=f32(u, q + 16), low_duration=f32(u, q + 20), transition_duration=f32(u, q + 24))
+    elif name == 'GlobalRain' and b - q >= 24:        # findings/script-effects.md "GlobalRain"
+        d.update(water_quantity=f32(u, q + 12), water_sediment_quantity=f32(u, q + 16), water_temperature=f32(u, q + 20))
+    elif name in ('Season', 'RepelTrigger') and b - q >= 16:
+        d.update(season=u32(u, q + 12)) if name == 'Season' else d.update(song=u32(u, q + 12))
+    elif name in ('Crack', 'RandomCrack') and b - q >= 12 + 8 + 68:   # findings/script-effects.md "Crack"
+        r = b - 68                                    # the 17 settings are the last 17 words (the ID is padded)
+        d.update(use_existing=u32(u, q + 12), col=u32(u, r), row=u32(u, r + 4),
+                 **dict(zip(CRACK_FIELDS, struct.unpack_from('>15f', u, r + 8))))
+    elif name.startswith('VolcanoChange') and b - q >= 24:
+        # u32 1, u32 ID length, UTF-16 target handle (padded to 4 bytes), then the class fields (dustai 0x100A9F00-
+        # 0x100AA520, findings/volcanoes.md): Phase u32 VolcanoPhase; PhaseDuration u32 VolcanoPhase + f32
+        # VolcanoPhaseDuration; Quantity / Temperature / CraterDepth / CraterRadius one f32 factor.
+        n = u32(u, q + 16)
+        r = q + 20 + 2 * n + (2 * n) % 4
+        d['target'] = u[q + 20:q + 20 + 2 * n].decode('utf-16-le', 'replace')
+        if name == 'VolcanoChangePhase':
+            d['phase'] = u32(u, r)
+        elif name == 'VolcanoChangePhaseDuration':
+            d.update(phase=u32(u, r), phase_duration=f32(u, r + 4))
+        else:
+            d['value'] = f32(u, r)
     elif b - q >= 20 and u32(u, q + 16) == 8:            # effects that target one object by ID
         d['target'] = u[q + 20:q + 36].decode('utf-16-le', 'replace')
     return d
