@@ -47,7 +47,7 @@ Directions: Left = x−1, Right = x+1, **Up = y+1, Down = y−1** (found by matc
 
 **Step 1, water cells:**
 1. Speed `v = (sum of the 4 stored outflows) / sqrt(depth)` (0 where depth ≤ 1/255).
-2. Erosion `e = clamp(0.002·(v − 0.4), 0, 0.01)` where depth ≤ 4, at most the soft ground present (blocked on cells whose vegetation byte maps to an `ErosionBlocking` mask). Sand goes from the ground into the column: terrain −e, soft −e, depth +e, sediment +e.
+2. Erosion `e = clamp(0.002·(v − 0.4), 0, 0.01)` where depth ≤ 4, at most the soft ground present; **0 on cells with an erosion-blocking plant** (see "Erosion blocking by plants" below). Sand goes from the ground into the column: terrain −e, soft −e, depth +e, sediment +e.
 3. Deposit `d = clamp(0.2·(0.6 − v)·sediment, 0, 0.5)`, using the sediment after step 2: terrain +d, soft +d, depth −d, sediment −d. (If sediment exceeds the fluid, the excess drops at once; not reachable in play.)
 
 **Step 1, lava cells:**
@@ -62,7 +62,7 @@ Directions: Left = x−1, Right = x+1, **Up = y+1, Down = y−1** (found by matc
 8. Stored outflow = `round(f·256)` (u16).
 
 **Step 2, sand slumping ("lateral erosion"), non-lava cells:**
-9. `lat = 0.05·max over neighbours of (terrain − neighbour terrain − 1)`, clamped to ≥ 0 and to the soft ground present. It is multiplied by the share of the cell's fluid leaving this step (`sum(f)/depth`; a dry cell counts as 1) and dropped entirely if that share is ≤ 0.1. The amount leaves the ground (terrain −lat, soft −lat) and is added to the fluid column as pure sediment (depth +lat, sediment +lat), mixed in before the outflow leaves.
+9. `lat = 0.05·max over neighbours of (terrain − neighbour terrain − 1)`, clamped to ≥ 0 and to the soft ground present. It is multiplied by the share of the cell's fluid leaving this step (`sum(f)/depth`; a dry cell counts as 1) and dropped entirely if that share is ≤ 0.1. **0 on cells with an erosion-blocking plant.** The amount leaves the ground (terrain −lat, soft −lat) and is added to the fluid column as pure sediment (depth +lat, sediment +lat), mixed in before the outflow leaves.
 
 **Step 2, transport:**
 10. Water: sender loses `sum(f)`, receiver gets the stored (rounded) flux. Sediment leaves at the concentration `(sediment + lat)/(depth + lat)`. The receiver gets `round(stored flux × concentration × 4096)/4096`; the sender loses the unrounded amount.
@@ -198,7 +198,7 @@ Read from the constructor; `P[k]` = parameter k. `ramp` = linear, clamped to its
 | `mv_WaterHeightTemperatureDampingThreshold/Factor` | `P34`, `P35` | |
 | `mv_BorderWaterSurfaceHeight`, `…TerrainSurfaceHeight`, `…SoftGroundQuantity` | `P31`, `P48`, `P49` | border band |
 | `mv_255`, `mv_Rcp255` | 255, 1/255 | |
-| `mv_ErosionBlocking` | `ParamU8` bytes 16–31 | 16-entry lookup for vegetation |
+| `mv_ErosionBlocking` | `ParamU8` bytes 16–31 | 16-entry lookup by vegetation type: 255 for types 9 and 10, 0 otherwise (read live) |
 
 ## Check against the running game
 [../tools/memscan.py](../tools/memscan.py) reads the game's memory (read-only). [../tools/live_check.py](../tools/live_check.py) captures two consecutive simulation states and compares them with the DLL harness and the Python model.
@@ -408,6 +408,13 @@ Logged with [tools/live_lava_added.py](../tools/live_lava_added.py) (whole grid 
 - **Breath of lava under water** (from play: the water level drops a lot and the lava ends up under it). Measured the same day with `tools/live_lava_added.py 600 8 1.0 water` (map total water per sample, `data/live/water_changes_20261201_122416.log`) and `tools/live_ground_changes.py` (ground per sample, `data/live/ground_changes_20261201_122549.log`) over three bursts (ticks 15463-15484, 15690-15746, 16017-16076), the map's background (+35 water and +0.6 ground per tick, from quiet stretches) subtracted: water lost per unit of ground gained **4.72, 4.27, 4.30**. The model's AddLava rule on a water cell (`dustsim.fluid_modifier`: the lava hardens under the water and the water loses rate x T / E, E = 8) gives **37.5 / 8 = 4.69** at the breath's temperature, so the breath behaves like that rule at 37.5 to within the noise (the whole-map totals include erosion elsewhere; not separated). Over longer windows the ratio falls (3.2 over ticks 16017-16118) because lava left over after the water is used up keeps hardening afterwards. At a vent's 255 the same rule would remove ~32 water per unit, so the brush temperature matters here.
 - **Breath of water:** adds clean water (component 3 = 0 in every new patch) at a steady **~280-300 per tick** in total (≈ 9,000 per second; two casts at ticks 16704-16781 and 16890-16950, +282 and +255 median per tick, plus a first one at 12833-12949, +276), spreading at once over 500-1,200 cells, so a per-cell rate was not separated. Picking water up by hand removed ~270-320 per tick (peaks ~500-700) and dropping it added ~140-150 per tick, also clean water; amounts picked up vs dropped did not pair up cleanly in the totals (the player's order of actions was only partly known). None of it went through the per-tick list either (only the water tree's RemoveWater and the type-1 entries).
 
+### Erosion blocking by plants (read live and checked against the DLL, 2026-12-01)
+Found from a compare-mode report on Story 9 (The Tears of Stone): right after every re-sync the island's east coast showed a band of "model ground lower" on the land side and "model ground higher" just offshore. That coast is covered in type 10 plants.
+- **Table from the running game:** the simulator's parameter block starts at simulator `+0x10` (ParamF at `+0x20`), so ParamU8 is at `+0x120`. Bytes 16-31 (`mv_ErosionBlocking`, indexed by the vegetation type = low nibble of grid component 6) were 255 at types 9 and 10 and 0 elsewhere. Those are the two species with `m_erosionBlocking` = 1 (findings/vegetation-fire-layers.md). Bytes 32-47 hold the vegetation propagate table (`0 1 2 3 4 1 2 3 4 9 9 1 2 1 4 0`), bytes 0-15 were 0. On that frame the map had 1,010 type-10 and 71 type-9 cells.
+- **Rule (DLL, the live frame and a made-up grid):** on a cell whose type maps to 255, both the flow erosion (Step 1, rule 2) and the sand slumping out of the cell (rule 9) are 0. Deposit still lands there. The made-up test: shallow water at speed 0.78 eroded 0.00076 per tick from bare cells and 0 from planted ones; a 10-unit dry sand step slumped 0.45 per tick on bare cells and 0 on planted ones; slow muddy water deposited 0.036 on both.
+- **Effect:** from the live Story 9 frame, the DLL step with the table vs without: planted cells changed by 0 to +0.015 over 30 ticks with blocking, -1.93 to +1.10 without (402 cells differed). Model without blocking, 300 ticks: 351 cells within 3 cells of the plants off by > 0.3 (up to 3.4). With blocking: none (max 0.03), and one tick matches the DLL to 1e-4.
+- **Model:** `dustsim.EROSION_BLOCKING` / `erosion_block(c6)` build a per-cell mask; `step` (numpy and numba) reads `G['block']`; `from_grid` builds it from component 6 and `tick` carries it along. DustView's model rebuilds it every tick from its own plants, and compare mode uses the game's current plants. The *Game* step path now also sends component 6 to the helper (it only sent 0-5, so the DLL saw no plants).
+
 ## Quirks
 - **Volume drift:** water, sediment and lava are subtracted unrounded and added rounded (outflows to 1/256, sediment to 1/4096).
 - **16-column temperature wrap:** lava crossing between column 16k−1 and 16k gets its temperature reduced modulo 256. If the wrapped value is ≤ the solidify threshold, it even arrives as water. The DLL hands block-edge values over as `temperature × 256` in 16 bits (driver `Run12345_Middle`). Real temperatures never exceed 255, so this never shows in play. It's only relevant when feeding the DLL custom values.
@@ -541,7 +548,7 @@ The third tree kind in the saves (entity type `0x28000004`) is the explosive tre
 - [ ] When the game uses `m_fluidParameters[1]` (flux caps 1000), i.e. what drives the element index in the copy routine `0x100FBA20`.
 - [x] ~~Lava temperature in the Python step~~: the row-below rule; matches the DLL to 0.002°.
 - [x] ~~Drained-lava edge case~~: the row-below rule (Quirks); modelled.
-- [ ] Vegetation `ErosionBlocking` (component 6 low nibble → `ParamU8` 16–31) not tested; `ParamU8` values the game passes not read.
+- [x] ~~Vegetation `ErosionBlocking` not tested; `ParamU8` values not read~~ (2026-12-01): read live and checked against the DLL, modelled ("Erosion blocking by plants").
 - [ ] Not exercised: `SedimentTransportThreshold/Factor` at non-default values, `WaterFluxScale`/`LavaFluxScale` ≠ 1, `LateralErosionWaterHeightThreshold`, and components 6/7 (vegetation, fire), which another job (`SimulatorGanjaIterator`) updates.
 - [ ] What the game does outside this step: modifiers (adding water/lava/sand from powers and sources), the border water level changing over time (Map 8 "HighTides"), and how many ticks run per frame in practice.
 - [ ] `GroundWaterMax` (0.1) has no Galileo counterpart; the record with hash `0xF271D3DB` (type `0x433`) is unnamed.

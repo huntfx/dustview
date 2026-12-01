@@ -31,6 +31,20 @@ NB = {L: (0, -1), R: (0, 1), U: (1, 0), D: (-1, 0)}
 OPP = {L: R, R: L, U: D, D: U}
 DEBUG = False
 
+# mv_ErosionBlocking (SimulatorParam ParamU8 bytes 16-31), indexed by the vegetation type (low nibble of grid
+# component 6): 255 = no erosion and no slumping out of that cell (deposit still lands there). The game sets 255 for
+# types 9 and 10 (species with m_erosionBlocking = 1), 0 for the rest (read live, Story 9, 2026-12-01; rule checked
+# against the DLL: findings/water-lava-sim.md "Erosion blocking by plants").
+EROSION_BLOCKING = np.zeros(16, np.uint8)
+EROSION_BLOCKING[[9, 10]] = 255
+
+
+def erosion_block(c6):
+    """(N, N) uint8 mask, 1 where the cell's plant blocks erosion / slumping, from grid component 6 (or None)."""
+    if c6 is None:
+        return None
+    return (EROSION_BLOCKING[np.asarray(c6) & 0xF] != 0).astype(np.uint8)
+
 
 def ramp(x, x0, x1, y0, y1):
     """Linear from y0 at x0 to y1 at x1, clamped to the end values (ConstParam ...ThresholdScaleMinMax)."""
@@ -49,7 +63,8 @@ def step(G, P):
 def step_numpy(G, P):
     """One full simulation step (water, sand, sediment and lava). G: dict with
     T (terrain surface), soft (soft ground), W (fluid height; negative = lava),
-    sed (sediment for water / temperature for lava), F (int32[4] stored outflows, 1/256 units).
+    sed (sediment for water / temperature for lava), F (int32[4] stored outflows, 1/256 units),
+    optional block ((N, N) uint8, erosion_block(): no erosion / slumping on those cells).
     Returns a new dict in the same layout. Order follows the DLL (Step1, then flow + transport)."""
     f32 = np.float32
     T, So, F = G['T'].copy(), G['soft'].copy(), G['F']
@@ -68,6 +83,9 @@ def step_numpy(G, P):
                 0, f32(P['SoftGroundErosionMax']))
     e = np.where(wet & (H <= f32(P['SoftGroundErosionWaterHeightMax'])), e, 0)
     e = np.minimum(e, So).astype(f32)
+    blk = G.get('block')                               # erosion-blocking plants (erosion_block)
+    if blk is not None:
+        e = np.where(blk != 0, f32(0), e).astype(f32)
     So -= e; T -= e; Sd += e; H += e
     d = np.clip(f32(P['SedimentDepotFactor']) * (f32(P['SedimentDepotThreshold']) - v) * Sd,
                 0, f32(P['SedimentDepotMax']))
@@ -115,6 +133,8 @@ def step_numpy(G, P):
     share = np.where(H > 0, f.sum(0) / np.where(H > 0, H, 1), 1)
     share = np.where(share > f32(P['ErosionSumFluxSumThreshold']), share, 0)
     lat = np.where(lava, 0, np.minimum(np.clip(drop, 0, None) * share, So)).astype(f32)
+    if blk is not None:
+        lat = np.where(blk != 0, f32(0), lat).astype(f32)
     So -= lat; T -= lat
     ratio = np.where(H + lat > 0, (Sd + lat) / np.where(H + lat > 0, H + lat, 1), 0).astype(f32)
     H = H + lat; Sd = Sd + lat
@@ -197,7 +217,8 @@ def from_grid(grid):
     gf = lambda c: grid[c].view(np.float32).copy()
     lr, ud = grid[4], grid[5]
     F = np.stack([lr & 0xFFFF, lr >> 16, ud & 0xFFFF, ud >> 16]).astype(np.int32)
-    return {'T': gf(0), 'soft': gf(1), 'W': gf(2), 'sed': gf(3), 'F': F}
+    return {'T': gf(0), 'soft': gf(1), 'W': gf(2), 'sed': gf(3), 'F': F,
+            'block': erosion_block(grid[6]) if grid.shape[0] > 6 else None}
 
 
 
@@ -878,7 +899,9 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
     a, b = RING
     G = dict(G, T=G['T'].copy(), soft=G['soft'].copy(), W=G['W'].copy(), sed=G['sed'].copy())
     set_border_ring(G, P)                              # on copies: G may be the state a viewer is drawing (the reset ring
-    out = (step_fn or step)(G, P)                      # showed up as a fake 35-unit ring difference in compare mode)                      # fresh arrays: copy the old band into them
+    out = (step_fn or step)(G, P)                      # showed up as a fake 35-unit ring difference in compare mode)
+    out['block'] = G.get('block')                      # erosion-blocking plants: kept until the caller updates them
+                                                       # fresh arrays: copy the old band into them
     band = ((slice(0, a), slice(None)), (slice(b + 1, None), slice(None)),
             (slice(a, b + 1), slice(0, a)), (slice(a, b + 1), slice(b + 1, None)))
     for k in ('T', 'soft', 'W', 'sed'):

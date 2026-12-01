@@ -992,9 +992,11 @@ class ModelSource(Source):
             ev.append((time.time(), self.tick + 1, peaks))
             del ev[:-20]
         if fluid == 'off':                       # fresh arrays: published frames keep the old ones
-            G = {k: v.copy() for k, v in self.G.items()}
+            G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}
         else:
-            G = dustsim.tick(self.G, self.P, (), (),
+            ex = getattr(self, 'extra', None)    # plants as they are now: types 9 / 10 block erosion and slumping
+            blk = dustsim.erosion_block(ex[6]) if ex is not None and len(ex) > 6 else None
+            G = dustsim.tick(dict(self.G, block=blk), self.P, (), (),
                              step_fn=self._game_step if fluid == 'game' and not self.helper_failed else None)
         if mods == 'game' and not (self.mods_failed or self.helper_failed):
             self._game_modifiers(G, srcs, reps)
@@ -1095,8 +1097,8 @@ class ModelSource(Source):
         dustsim.step (and stays there) if the helper cannot run."""
         try:
             R = self._helper()
-            grid = state_to_grid(G)              # components 0-5 packed as the game stores them
-            R.put(grid, range(6))
+            grid = state_to_grid(G, getattr(self, 'extra', None))   # components 0-5 packed as the game stores them,
+            R.put(grid, range(7))                # + the plants (component 6: erosion blocking, ParamU8 16-31)
             R.run(0, 1)
             out = self._helper_holds = dustsim.from_grid(R.get(range(6), out=grid))
             return out                           # dustsim.tick only copies the unchanged border band into it
@@ -1183,7 +1185,7 @@ class ModelSource(Source):
             todo, self.pending = self.pending, []
         if not todo:
             return
-        G = {k: v.copy() for k, v in self.G.items()}   # a copy: read() may be converting the old state
+        G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}   # a copy: read() may be converting the old state
         for fn in todo:
             fn(G)
         with self.lock:
@@ -1461,7 +1463,11 @@ class CompareSource(Source):
                 ev = self.__dict__.setdefault('peak_events', [])
                 ev.append((time.time(), self.model_tick + 1, peaks))
                 del ev[:-20]
-            G = dustsim.tick(G, self.P, srcs, reps)
+            gg = self.game.grid                       # the game's plants now (compare mode does not run vegetation):
+            if getattr(self, '_block_of', None) is not gg:   # types 9 / 10 block erosion and slumping
+                self._block = dustsim.erosion_block(gg[6]) if gg is not None and len(gg) > 6 else None
+                self._block_of = gg
+            G = dustsim.tick(dict(G, block=self._block), self.P, srcs, reps)
             ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)
                 dustsim.apply_modifiers(G, ground, self.P)
