@@ -111,9 +111,12 @@ class ControlPanel:
             var = self.step_vars[attr] = tk.StringVar(value=getattr(dustview, attr))
             for val in choices:
                 self._radio(row, {'off': 'Disabled', 'game': 'Game', 'model': 'Model'}[val], var, val,
-                            lambda a=attr, v=var: setattr(dustview, a, v.get())).pack(side='left', padx=(4, 0))
+                            lambda a=attr, v=var: (setattr(dustview, a, v.get()), app.step_changed(a))).pack(side='left', padx=(4, 0))
         ttk.Label(box, text="Game = the game's own simulation code, run in a helper program (matches the game "
-                            "exactly). Model = DustView's re-implementation. Water, lava and sand are one step in "
+                            "exactly). Model = DustView's re-implementation. Compare mode (C) follows the Water / lava / "
+                            "sand and Vegetation / fire choices too (changing one re-syncs it): Game there shows only what "
+                            "happens outside the simulation step, Model also shows where DustView's step drifts from the "
+                            "game's. Water, lava and sand are one step in "
                             "the game, so they share one choice. Sources / repels = springs, lava vents, drains "
                             "and village repels. Waves / tide = the level script's edge waves and sea level "
                             "(Disabled keeps the current level). Terraforming = the script's TerraForming "

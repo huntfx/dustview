@@ -1470,6 +1470,34 @@ class CompareSource(Source):
             return False
         return True
 
+    # The Model tab's Water / lava / sand and Vegetation / fire choices apply here too (2026-12-01): Game = the game's own
+    # DLL step through the helper (no drift from the model's rounding, so only effects outside the step show as
+    # differences), Model = DustView's re-implementation. Disabled: water falls back to the model step (compare mode needs
+    # a step); vegetation keeps the plants from the last sync (the earlier behaviour). Changing a choice re-syncs.
+    # The helper and step code are model mode's (they use self.P, self.extra, self.helper, level_name).
+    helper_failed = False
+    _helper_consts = _helper_image = _helper_holds = None
+    _veg_consts = None
+    _helper = ModelSource._helper
+    _game_step = ModelSource._game_step
+    _vegetation_tick = ModelSource._vegetation_tick
+    _vegetation_model = ModelSource._vegetation_model
+
+    @property
+    def level_name(self):
+        """The level file's name for the live story level (vegsim's species set per level), or ''."""
+        n = level_number(self.live)
+        if n is None:
+            return ''
+        import re
+        return next((x for x in level_names() if re.match(r'ALPHA_Map%d_' % n, x) and 'Demo' not in x), '')
+
+    def steps(self):
+        """(water / lava / sand, vegetation) as compare mode runs them: 'game' / 'model' / 'off'."""
+        fluid = 'game' if FLUID_STEP == 'game' and not self.helper_failed else 'model'
+        plants = 'off' if VEGETATION_STEP == 'off' or (VEGETATION_STEP == 'game' and self.helper_failed) else VEGETATION_STEP
+        return fluid, plants
+
     REPEL_OFFSET = 0                               # game list tick used for model tick t + 1: t + 1 + this (the game listed
                                                    # its peak push at the tick its music bar wrapped, live 2026-12-01)
 
@@ -1531,18 +1559,24 @@ class CompareSource(Source):
                 ev = self.__dict__.setdefault('peak_events', [])
                 ev.append((time.time(), self.model_tick + 1, peaks))
                 del ev[:-20]
-            gg = self.game.grid                       # the game's plants now (compare mode does not run vegetation):
-            if getattr(self, '_block_of', None) is not gg:   # types 9 / 10 block erosion and slumping
+            # plants blocking erosion / slumping (types 9 / 10): the model's own when it runs vegetation, else the game's now
+            gg = self.extra if VEGETATION_STEP != 'off' else self.game.grid
+            if getattr(self, '_block_of', None) is not gg:
                 self._block = dustsim.erosion_block(gg[6]) if gg is not None and len(gg) > 6 else None
                 self._block_of = gg
-            G = dustsim.tick(dict(G, block=self._block), self.P, srcs, reps)
+            fluid = self.steps()[0]                   # the Model tab's choice: the game's DLL step or the model's
+            G = dustsim.tick(dict(G, block=self._block), self.P, srcs, reps,
+                             step_fn=self._game_step if fluid == 'game' else None)
             ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)
                 dustsim.apply_modifiers(G, ground, self.P)
             self._script_effects(G, self.model_tick + 1 + self.SCRIPT_OFFSET)
+            extra = self._vegetation_tick(G) if VEGETATION_STEP != 'off' else None   # the Model tab's choice
             with self.lock:
                 if self.gen == gen:                   # not re-synced meanwhile
                     self.G, self.model_tick = G, self.model_tick + 1
+                    if extra is not None:
+                        self.extra = extra
 
     def read(self):
         fr = self.live.read()
@@ -1615,7 +1649,9 @@ class CompareSource(Source):
         pair = getattr(self, 'pair', None)
         stale = pair is not None and pair[1] is not None and self.game.tick - pair[1].tick > 10
         frozen = ' | game grid not changing (paused / menu?): model held' if getattr(self, 'frozen', 0) > 3 else ''
-        return 'model vs game (G: game / model / differences) | game tick %d, model tick %d%s%s | %s | %s | %s' % (
+        fluid, plants = self.steps()
+        return 'model vs game (G: game / model / differences) | steps: water/lava/sand %s, plants %s | game tick %d, model tick %d%s%s | %s | %s | %s' % (
+            fluid, {'off': 'not run (plants from the sync)'}.get(plants, plants),
             self.game.tick, self.model_tick, ((' (%d behind%s)' % (lag, ': the differences shown are from tick %d, the model is not '
                                               'keeping up' % pair[1].tick if stale else '')) if lag else ''), frozen, self.note,
             self.script_note or 'script: -', self.live.status()) + (
@@ -2573,6 +2609,16 @@ class App:
         if not isinstance(self.src, CompareSource):
             return None
         return 'differences' if self.view == 'model vs game' else self.src.show
+
+    def step_changed(self, attr):
+        """A Model tab simulation choice changed: compare mode follows the water and vegetation choices, so it
+        re-syncs to the game to start the comparison clean."""
+        if attr in ('FLUID_STEP', 'VEGETATION_STEP') and isinstance(self.src, CompareSource):
+            self.src.resync()
+            fluid, plants = self.src.steps()
+            self.say('compare mode re-synced: water / lava / sand by the %s step, plants %s' % (
+                fluid, 'not run' if plants == 'off' else 'by the %s step' % plants))
+        self.dirty = True
 
     def toggle_compare_show(self):
         """G (compare mode): game -> model -> differences -> game. Both keep running throughout."""
