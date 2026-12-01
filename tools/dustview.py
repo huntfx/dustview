@@ -388,9 +388,11 @@ class LiveGame(Source):
         if cap is None:
             return None
         m, raw, params = cap
-        if self.last_tick is not None and m < self.last_tick:   # tick counter went back: a map (re)loaded
-            self._relook = True
+        if self.last_tick is not None and m < self.last_tick - 30:   # tick counter went back: a map (re)loaded
+            self._relook = True                  # (by more than a stray read: those dropped the script log, findings)
             self.source_note = 'map loaded: looking for the source list...'
+        elif self.last_tick is not None and m < self.last_tick:   # a stray older capture: skip it
+            return None
         if m == self.last_tick:
             self.paused = bool(self.tick_times) and time.time() - self.tick_times[-1][1] > 0.5   # no new tick for 0.5 s
             return None
@@ -632,8 +634,10 @@ class LiveGame(Source):
             last = getattr(self, '_script_tick', None)
             if m == last:
                 return
-            if last is not None and m < last:            # the counter went back (map loaded / reloaded): the old
+            if last is not None and m < last - 30:       # the counter went back (map loaded / reloaded): the old
                 self.script_log = {}                     # level's snapshots must not be matched to the new ticks
+            elif last is not None and m < last:          # a stray read: ignore it (clearing on any step back wiped the
+                return                                   # log and left compare mode without waves, findings)
             acts = r.running()
             self._script_tick = m
             self._poll_bar(m)
@@ -1317,7 +1321,16 @@ class CompareSource(Source):
         game: LiveGame.script_at), applied to G in place: brushes through the game's own brush job (helper;
         the Python copy if that fails), waves as the model's edge profiles."""
         acts = self.live.script_at(tick) if hasattr(self.live, 'script_at') else None
-        if acts is None:
+        last = getattr(self, '_last_acts', None)
+        if acts is not None:
+            self._last_acts = (tick, acts)
+        elif last is not None and 0 < tick - last[0] <= 90:
+            # no snapshot for this tick (the reader misses some): keep the last running actions, timers moved on.
+            # Skipping them left the wave edge without waves for those ticks, which drained the whole sea edge
+            # (Story 3: 7 missed ticks -> the whole-map desync, 2026-12-01)
+            acts = [dict(a, timer=a['timer'] + (tick - last[0]) / 31.0) for a in last[1]]
+            self.script_gaps = getattr(self, 'script_gaps', 0) + 1
+        else:
             self.script_note = 'script: no running-action snapshot for this tick'
             return
         import terraform, level_schedule
@@ -1433,9 +1446,11 @@ class CompareSource(Source):
             srcs = live.applied_sources()             # what the game applied this tick (fade-in, burial included)
             reps = None
             if getattr(live, 'vec', None) is not None and hasattr(live, 'repel_at'):
-                reps, exact = live.repel_at(self.model_tick + 1 + self.REPEL_OFFSET)   # the game's list of this tick
+                reps, exact = live.repel_at(self.model_tick + 1 + self.REPEL_OFFSET, reach=60)   # the game's list
                 self.repel_hits = getattr(self, 'repel_hits', 0) + (1 if exact else 0)
                 self.repel_misses = getattr(self, 'repel_misses', 0) + (0 if exact else 1)
+                if reps is None:                      # list found but nothing logged near this tick: no repels rather
+                    reps = []                         # than the model's own rule (it repelled villages the game did not)
             if reps is None and VILLAGE_REPEL_RULE:
                 reps = self._village_repels(G)        # no per-tick list: the model's village rule, game's bar
             elif reps is None:
@@ -2538,6 +2553,12 @@ class App:
         self.src = new
         self.frame, self.events, self.acc, self.acc_tick = None, [], {}, None
         self.pending_takeover = None
+        if self.view == 'model vs game' and not isinstance(new, CompareSource):
+            # the differences view needs compare mode: without it render_compare falls back to the plain natural
+            # colours (looked like game textures switched off after loading a level from the differences view)
+            self.view = getattr(self, '_view_before_diff', 'natural') or 'natural'
+            if self.view == 'model vs game':
+                self.view = 'natural'
         if self.view == 'unexplained changes' and hasattr(new, 'enable_explain'):
             new.enable_explain()
         self.dirty = True

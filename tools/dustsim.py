@@ -874,10 +874,11 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
     """One full game tick as far as modelled: border ring reset, step(), sources, then RepulseFluid
     modifiers (village outposts; entries with col, row, radius, amount, f5). The 32-cell band
     outside the ring is kept unchanged. Not modelled: tides/waves, script changes, player powers.
-    step_fn(G, P) replaces step() (e.g. the game's own DLL step; it must return fresh arrays)."""
+    step_fn(G, P) replaces step() (e.g. the game's own DLL step; it must return fresh arrays). G is not changed."""
     a, b = RING
-    set_border_ring(G, P)
-    out = (step_fn or step)(G, P)                      # fresh arrays: copy the old band into them
+    G = dict(G, T=G['T'].copy(), soft=G['soft'].copy(), W=G['W'].copy(), sed=G['sed'].copy())
+    set_border_ring(G, P)                              # on copies: G may be the state a viewer is drawing (the reset ring
+    out = (step_fn or step)(G, P)                      # showed up as a fake 35-unit ring difference in compare mode)                      # fresh arrays: copy the old band into them
     band = ((slice(0, a), slice(None)), (slice(b + 1, None), slice(None)),
             (slice(a, b + 1), slice(0, a)), (slice(a, b + 1), slice(b + 1, None)))
     for k in ('T', 'soft', 'W', 'sed'):
