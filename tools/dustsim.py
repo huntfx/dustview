@@ -756,7 +756,9 @@ SWEEP_RATE = 2 * np.pi       # rad/s: the sampling angle (Village +0x2A0) turns 
 WORLD_PER_CELL = 1.5         # world units per grid cell (dustai 0x101400C0: cell = trunc((world + 384) x 2/3), live)
 REF_RADIUS = 10              # model only: reference height = lowest ground within this many cells (the game uses
                              # the lowest of the village's buildings, +0x2B4; live 0-2.2 below this estimate)
-REPEL_BAR_TICKS = 61.8       # music bar measured live (~2.0 s): peak pushes on every bar, all villages in step
+REPEL_BAR_SECONDS = 1.992    # music bar: peak pushes on every bar, all villages in step; on the music's own clock
+                             # (live 2026-12-01, 70 bars, tools/live_music.py): 60-63 game steps, every peak push
+                             # 1 step after the music player's bar flag
 
 
 class VillageRepels:
@@ -773,12 +775,15 @@ class VillageRepels:
       or fire hits).
     A song starts when its flag is on (the village knows it) and runs 10 s; at the end it restarts while the flag is
     still on. While on: radius = size x 2/3 (water truncated), amount 1; the size jumps to size x (1 + scale) once
-    per episode at the first half bar and shrinks back in 1 s; water also pushes one tick of radius + 6 at amount 3.2
-    on every bar. Not modelled: the villager's walk before the first push, the game's music clock (bars run from
-    model tick 0), the exact reference height (the game uses the village's buildings)."""
+    per repel start (not per 10 s restart) at the first half bar and shrinks back in 1 s; water also pushes one tick of radius + 6 at amount 3.2
+    on every bar. Bars are REPEL_BAR_SECONDS of model time long and start at model tick 0 unless sync_bar() gives
+    the tick of a peak push read from the game (LiveGame.bar_peak; takeover and compare mode). Not modelled:
+    the villager's walk before the first push, the exact reference height (the game uses the village's buildings)."""
 
     def __init__(self, rate=31.0):
         self.rate, self.state, self.threat = rate, {}, {}
+        self.bar = REPEL_BAR_SECONDS * rate     # ticks per music bar
+        self.bar0 = 0.0                          # a tick with a peak push (bar phase)
         self.forced = set()     # songs forced on regardless of threat ('water' / 'lava'): the script's RepelTrigger
 
     @staticmethod
@@ -816,10 +821,18 @@ class VillageRepels:
                 return True
         return False
 
+    def sync_bar(self, peak_tick):
+        """Put the bars in phase with the game: `peak_tick` is a tick (in the units passed to entries) with a
+        peak push."""
+        self.bar0 = float(peak_tick)
+
+    def _bar(self, t, shift=0.0):
+        return int(np.floor((t - self.bar0) / self.bar - shift))
+
     def entries(self, G, reps, tick, fire=None):
         """This tick's RepulseFluid entries: entries with a 'totem' key are village songs and are gated by
         the rule above; others pass unchanged. fire: grid component 6 (uint32) for the lava song's fire test."""
-        out, bar, dt = [], REPEL_BAR_TICKS, 1.0 / self.rate
+        out, dt = [], 1.0 / self.rate
         ang = SWEEP_RATE * tick * dt
         for e in reps:
             tid = e.get('totem')
@@ -838,17 +851,20 @@ class VillageRepels:
                 if age >= THREAT_MEMORY:
                     self.state.pop(key, None)
                     continue
-                st = self.state[key] = dict(end=tick + REPEL_DURATION * self.rate, jump=None, size=cfg['size'])
+                jump = st['jump'] if st is not None else None   # a restart while still threatened keeps it: the size
+                st = self.state[key] = dict(end=tick + REPEL_DURATION * self.rate, jump=jump, size=cfg['size'])
+                                                    # jumps once per repel start, not per 10 s episode (live 2026-12-01)
             base = cfg['size']
-            if st['jump'] is None and int(tick / bar - 0.5) != int((tick - 1) / bar - 0.5):
+            if st['jump'] is None and self._bar(tick, 0.5) != self._bar(tick - 1, 0.5):
                 st['jump'] = tick                                   # first half bar of the episode
             size = base
             if st['jump'] is not None:
-                size = max(base, base * (1 + cfg['scale']) - base * cfg['scale'] * (tick - st['jump']) / self.rate)
+                size = max(base, base * (1 + cfg['scale']) - base * cfg['scale'] * (tick - st['jump'] + 1) / self.rate)
+                # + 1: one frame of shrinking before the push (live: radius 31 on the jump tick, not trunc(48 x 2/3) = 32)
             st['size'] = size
             radius = float(int(size * 2 / 3)) if kind == 'water' else size * 2 / 3
             amount = 1.0
-            if cfg['peak'] and int(tick / bar) != int((tick - 1) / bar):
+            if cfg['peak'] and self._bar(tick) != self._bar(tick - 1):
                 radius, amount = float(int(size * 2 / 3) + 6), 3.2
             out.append(dict(e, radius=radius, amount=amount))
         return out

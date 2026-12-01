@@ -512,7 +512,8 @@ class LiveGame(Source):
                         self.refresh_sources(paused_check=True)
                 delta = live_generators.dustai_delta(self.p) if delta is None else delta
                 if getattr(self, 'script_reader', None) is None:
-                    import live_script
+                    import live_script, live_music
+                    self.music_reader = live_music.BarReader(self.p, delta)
                     self.script_reader = live_script.Reader(self.p, delta)
                 gens = live_generators.generators(self.p, delta)
                 self.gen_addrs = [int(g['address'], 16) for g in gens]
@@ -574,15 +575,51 @@ class LiveGame(Source):
                 try:
                     n = struct.unpack('<I', self.p.read(vec + 4, 4))[0]
                     if 0 < n <= 4096:
+                        m0 = self._counter()
                         es = live_generators.read_modifier_list(self.p, vec, 0.002)
                         if es:
                             self._latest_entries = (time.time(), es)
+                            if self._counter() == m0:      # whole read within one tick: keep its repels by tick
+                                self._log_repels(m0, es)
                 except Exception:
                     pass
             self._poll_script()
             time.sleep(0.002)
 
     SCRIPT_KEEP = 1200                           # ticks of running-action snapshots kept (~40 s)
+
+    def _log_repels(self, m, es):
+        """The RepulseFluid (type 1) entries the game listed at tick counter m, for compare mode (repel_at). The
+        list is caught several times per tick; the first catch per tick is kept."""
+        log = self.__dict__.setdefault('repel_log', {})
+        if m in log:
+            return
+        if log and m < max(log):                     # counter went back: new level
+            log.clear()
+        log[m] = [dict(e) for e in es if e.get('type') == 1]
+        peaks = [e for e in log[m] if e.get('amount', 1) > 1.5]
+        if peaks:                                    # for the beat indicator (App.draw_beat)
+            ev = self.__dict__.setdefault('peak_events', [])
+            ev.append((time.time(), m, peaks))
+            del ev[:-20]
+        if len(log) > self.SCRIPT_KEEP:
+            for k in sorted(log)[:len(log) - self.SCRIPT_KEEP]:
+                del log[k]
+
+    def repel_at(self, tick, reach=3):
+        """The repel entries the game listed at `tick` (exact: True), else those of the latest logged tick up to
+        `reach` before it with one-tick peak pushes (amount > 1) turned back into normal ones (exact: False);
+        (None, False) if nothing is logged."""
+        log = getattr(self, 'repel_log', None) or {}
+        es = log.get(tick)
+        if es is not None:
+            return es, True
+        for k in range(tick - 1, tick - reach - 1, -1):
+            es = log.get(k)
+            if es is not None:
+                return [dict(e, radius=e['radius'] - 6, amount=1.0) if e.get('amount', 1) > 1.5 and e['f5'] < 0
+                        else e for e in es], False
+        return None, False
 
     def _poll_script(self):
         """Once per game tick: the level script's running actions (live_script; TerraForming, waves,
@@ -599,6 +636,7 @@ class LiveGame(Source):
                 self.script_log = {}                     # level's snapshots must not be matched to the new ticks
             acts = r.running()
             self._script_tick = m
+            self._poll_bar(m)
             log = self.__dict__.setdefault('script_log', {})
             log[m] = acts
             if len(log) > self.SCRIPT_KEEP:
@@ -606,6 +644,28 @@ class LiveGame(Source):
                     del log[k]
         except Exception:
             pass
+
+    bar_peak = None                              # game tick of the latest (or next) village peak push, from the music bar
+
+    def _poll_bar(self, m):
+        """The music bar's position at game tick m (live_music.BarReader): the peak push is listed at
+        m - pos + 2. Kept as bar_peak for the model's village repels (takeover, compare mode)."""
+        mr = getattr(self, 'music_reader', None)
+        if mr is None:
+            return
+        try:
+            pos = mr.pos()
+        except Exception:
+            return
+        last, self._bar_pos = getattr(self, '_bar_pos', None), pos
+        if not 0 < pos < 200:                          # 0 = paused / no music
+            return
+        # pos counts frames, not steps: it falls 1-5 behind the tick counter within a bar (live 2026-12-01), so
+        # only the reading at the wrap is exact. The game listed its peak push at the wrap tick (+-1: 25 pushes).
+        if last is not None and pos < last:
+            self.bar_peak = m - pos + 1
+        elif self.bar_peak is None:                    # first reading: rough until the next wrap
+            self.bar_peak = m - pos + 1
 
     def script_at(self, tick, reach=8):
         """The running actions at game tick `tick` (that tick's snapshot, else the latest one up to `reach`
@@ -921,6 +981,12 @@ class ModelSource(Source):
             vr.forced = self.schedule.forced_songs() if self.schedule is not None else set()
             ex = getattr(self, 'extra', None)    # grid component 6: burning plants for the lava song
             reps = vr.entries(self.G, reps, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
+        self.last_repels = (self.tick + 1, reps)     # for the beat indicator (App.draw_beat)
+        peaks = [e for e in reps if e.get('amount', 1) > 1.5]
+        if peaks:
+            ev = self.__dict__.setdefault('peak_events', [])
+            ev.append((time.time(), self.tick + 1, peaks))
+            del ev[:-20]
         if fluid == 'off':                       # fresh arrays: published frames keep the old ones
             G = {k: v.copy() for k, v in self.G.items()}
         else:
@@ -1325,6 +1391,27 @@ class CompareSource(Source):
             return False
         return True
 
+    REPEL_OFFSET = 0                               # game list tick used for model tick t + 1: t + 1 + this (the game listed
+                                                   # its peak push at the tick its music bar wrapped, live 2026-12-01)
+
+    def _village_repels(self, G):
+        """Village repels for the model's next tick when the game's per-tick list is not available (levels with
+        no spring / vent running, e.g. Story 1): dustsim.VillageRepels on the live totems' songs (as ModelSource
+        builds them), with the music bar re-synced to the game's every tick (LiveGame.bar_peak)."""
+        live = self.live
+        vr = self.__dict__.setdefault('village_repels', dustsim.VillageRepels(ModelSource.GAME_RATE))
+        peak = getattr(live, 'bar_peak', None)
+        if peak is not None:
+            vr.sync_bar(peak - 1)                     # entries(tick) makes the state of tick + 1
+        tot = getattr(live, 'totems', None) or []
+        if getattr(self, '_songs_of', None) is not tot:   # the live reader makes a new list when it rescans
+            totems = [dict(t) for t in tot]
+            loose = songs_from_modifiers(totems, live_repulsors(live), mark_built=True)
+            with_knowledge(totems, level_number(live))
+            self._songs, self._songs_of = totem_repulsors(totems, loose), tot
+        ex = self.extra
+        return vr.entries(G, self._songs, self.model_tick, ex[6] if ex is not None and len(ex) > 6 else None)
+
     def _loop(self):
         while self.running:
             with self.lock:
@@ -1344,7 +1431,21 @@ class CompareSource(Source):
                 self._params_obj = self.game_params
                 self.P = {n: float(v) for n, v in zip(galileo.PARAM_NAMES, np.asarray(self.game_params, np.float32))}
             srcs = live.applied_sources()             # what the game applied this tick (fade-in, burial included)
-            reps = [e for e in (getattr(live, 'other_modifiers', None) or []) if e.get('type') == 1]
+            reps = None
+            if getattr(live, 'vec', None) is not None and hasattr(live, 'repel_at'):
+                reps, exact = live.repel_at(self.model_tick + 1 + self.REPEL_OFFSET)   # the game's list of this tick
+                self.repel_hits = getattr(self, 'repel_hits', 0) + (1 if exact else 0)
+                self.repel_misses = getattr(self, 'repel_misses', 0) + (0 if exact else 1)
+            if reps is None and VILLAGE_REPEL_RULE:
+                reps = self._village_repels(G)        # no per-tick list: the model's village rule, game's bar
+            elif reps is None:
+                reps = [e for e in (getattr(live, 'other_modifiers', None) or []) if e.get('type') == 1]
+            self.last_repels = (self.model_tick + 1, reps)
+            peaks = [e for e in reps if e.get('amount', 1) > 1.5]
+            if peaks:                                 # for the beat indicator (App.draw_beat)
+                ev = self.__dict__.setdefault('peak_events', [])
+                ev.append((time.time(), self.model_tick + 1, peaks))
+                del ev[:-20]
             G = dustsim.tick(G, self.P, srcs, reps)
             ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)
@@ -1381,7 +1482,8 @@ class CompareSource(Source):
                 self.note = ('source list found: in step since game tick %d' % self.synced_at
                              if getattr(self.live, 'vec', None) is not None else
                              'no springs / vents in this level: model runs without the source list since game tick %d '
-                             '(power edits are not copied: they show as differences)' % self.synced_at)
+                             '(villages repel by the model rule, in time with the game music; power edits are not '
+                             'copied: they show as differences)' % self.synced_at)
             with self.lock:
                 self.target = fr.tick
         with self.lock:
@@ -1427,7 +1529,9 @@ class CompareSource(Source):
         return 'model vs game (G: game / model / differences) | game tick %d, model tick %d%s%s | %s | %s | %s' % (
             self.game.tick, self.model_tick, ((' (%d behind%s)' % (lag, ': the differences shown are from tick %d, the model is not '
                                               'keeping up' % pair[1].tick if stale else '')) if lag else ''), frozen, self.note,
-            self.script_note or 'script: -', self.live.status())
+            self.script_note or 'script: -', self.live.status()) + (
+            ' | repels from the game list: %d of %d ticks exact' % (self.repel_hits, self.repel_hits + self.repel_misses)
+            if getattr(self, 'repel_hits', None) is not None else '')
 
     def stop(self):                                 # the live reader stays (App.live)
         self.running = False
@@ -2517,9 +2621,13 @@ class App:
                 btrees = live_generators.bang_trees(self.src.p)
             except Exception:
                 pass
+        peak = getattr(self.src, 'bar_peak', None)       # the game's music bar (LiveGame._poll_bar)
         self.src = ModelSource(fr.grid, fr.params, self.current_sources(), fr.tick, 'from live tick %d' % fr.tick,
                                live_repulsors(self.src), totems=getattr(self.src, 'totems', None), fire_trees=trees,
                                water_trees=wtrees, bang_trees=btrees)
+        if peak is not None:                     # village peak pushes in phase with the game's music bar
+            vr = self.src.__dict__.setdefault('village_repels', dustsim.VillageRepels(self.src.GAME_RATE))
+            vr.sync_bar(peak - 1)                # entries(tick) makes the state of tick + 1
         self.dirty = True
 
     def on_move(self, e):
@@ -2814,6 +2922,8 @@ class App:
                 cx, cy, r = *self.to_px(y, x), e['radius'] * k
                 dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(235, 235, 235), width=1)
                 dr.text((cx + r + 2, cy - 6), 'mod %+g/%+g' % (e['amount'], e['f5']), fill=(235, 235, 235))
+        if self.overlay:
+            self.draw_beat(img, k)
         self.draw_slice(img)
         if self.highlight is not None:           # Script tab: the event double-clicked
             hr, hc, hrad, ht = self.highlight
@@ -2845,6 +2955,51 @@ class App:
         else:
             self.photo = ImageTk.PhotoImage(img)
             self.canvas.configure(image=self.photo)
+
+    BEAT_FLASH = 0.3                             # s a bar start / peak push stays lit (one tick is too short to see)
+
+    def draw_beat(self, img, k):
+        """Music-bar indicator (top left): the game's bar (live reader, LiveGame.bar_peak) and the model's
+        (dustsim.VillageRepels), each a bar filling over one music bar and lit at its start; plus a ring on every
+        village peak push (radius + 6 at amount 3.2) of the last BEAT_FLASH s: cyan = the game's list (drawn 3 px
+        larger), yellow = the model's. Pushes last one tick, so both sides record them as they happen (peak_events)."""
+        src = self.src
+        live = src if isinstance(src, LiveGame) else getattr(src, 'live', None) if isinstance(src, CompareSource) else None
+        rows = []
+        shown = getattr(getattr(self, 'frame', None), 'tick', None)   # compare mode: game and model at the tick on screen
+        if live is not None and getattr(live, 'bar_peak', None) is not None:
+            t = shown if isinstance(src, CompareSource) and shown is not None else getattr(live, '_script_tick', None)
+            if t is not None:
+                rows.append(('game', ((t - live.bar_peak) % (dustsim.REPEL_BAR_SECONDS * 31)) /
+                             (dustsim.REPEL_BAR_SECONDS * 31)))
+        vr = src.__dict__.get('village_repels') if hasattr(src, '__dict__') else None
+        mt = shown if isinstance(src, CompareSource) else getattr(src, 'tick', None)
+        if vr is not None and mt is not None:
+            rows.append(('model', ((mt - 1 - vr.bar0) % vr.bar) / vr.bar))
+        now = time.time()
+        dr = ImageDraw.Draw(img)
+        own = src.__dict__.get('peak_events', []) if hasattr(src, '__dict__') else []
+        for who, evs, colour, grow in (('game', getattr(live, 'peak_events', []) if live is not None else [],
+                                        (0, 230, 255), 3), ('model', own if not isinstance(src, LiveGame) else [],
+                                        (255, 230, 0), 0)):
+            for t0, _, peaks in list(evs):
+                if now - t0 >= self.BEAT_FLASH:
+                    continue
+                for e in peaks:              # the game's ring 3 px larger, so both show when they coincide
+                    y, x = self.cell_to_disp[int(e['row']), int(e['col'])]
+                    cx, cy, r = *self.to_px(y, x), e['radius'] * k + grow
+                    dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=colour, width=3)
+        if not rows:
+            return
+        x0, y0, w = 6, 6, 90
+        dr.rectangle([x0 - 3, y0 - 3, x0 + 48 + w + 3, y0 + 14 * len(rows) + 1], fill=(0, 0, 0))
+        for i, (who, ph) in enumerate(rows):
+            y = y0 + 14 * i
+            lit = ph * dustsim.REPEL_BAR_SECONDS < self.BEAT_FLASH
+            colour = (0, 230, 255) if who == 'game' else (255, 230, 0)
+            dr.text((x0, y), '%s %s' % ('*' if lit else ' ', who), fill=colour if lit else (200, 200, 200))
+            dr.rectangle([x0 + 48, y + 2, x0 + 48 + w, y + 10], outline=(120, 120, 120))
+            dr.rectangle([x0 + 48, y + 2, x0 + 48 + int(w * ph), y + 10], fill=colour)
 
     def update_info(self):
         fr = self.frame
