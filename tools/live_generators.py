@@ -344,6 +344,41 @@ def bang_tree_at(p, a, delta):
     return d
 
 
+# ---------------------------------------------------------------- volcanoes
+VOLCANO_VTABLE = 0x1015C1B0                      # DustAi::Volcano (a FluidGenerator subclass; tools/volcano.py)
+
+
+def volcanoes(p, delta=None):
+    """Addresses of the live volcano objects (scans memory, ~1.5 s; follow them with volcano_at). The class
+    template (state 0) and stray matches are skipped."""
+    delta = dustai_delta(p) if delta is None else delta
+    return [a for a in p.find(struct.pack('<I', VOLCANO_VTABLE + delta)) if a % 4 == 0 and volcano_at(p, a, delta)]
+
+
+def volcano_at(p, a, delta):
+    """One live volcano (None if a is not one any more), with the keys of sav_sources.volcanoes so
+    volcano.Volcano can be built from it, plus base (+0x2B4: the vent's ground minus the stored current height,
+    fixed when the level loads; 91.21 on Story 9 = the level file's ground at the vent) and pending (+0x2C0, a
+    phase the script asked for). Offsets: findings/volcanoes.md / sav_sources.volcanoes (read live 2026-12-01,
+    Story 9: grid cell +0x144 / +0x148 = 132 / 268 as in the level file)."""
+    raw = p.read(a, 0x2D0)
+    if raw is None or len(raw) < 0x2D0 or struct.unpack_from('<I', raw, 0)[0] != VOLCANO_VTABLE + delta:
+        return None
+    u = lambda o: struct.unpack_from('<I', raw, o)[0]
+    f = lambda o: struct.unpack_from('<f', raw, o)[0]
+    col, row, size, state, bmin, bmax = u(0x144), u(0x148), u(0x1E8), u(0x2BC), u(0x284), u(0x288)
+    if not (0 < col < 512 and 0 < row < 512 and 0 < size <= 128 and 1 <= state <= 4 and bmin <= bmax <= 100):
+        return None
+    return dict(address=hex(a), id='%X' % u(0x54), index=0, col=col, row=row, size=size, radius=size / 2,
+                mode=u(0x208), height=f(0x1DC), height_mode=u(0x1D8), temperature_editor=u(0x1F0), rate=f(0x1F8),
+                time_between_explosions=f(0x2B8), state=state, state_timer=f(0x2C4), bombs_left=u(0x2C8),
+                bomb_timer=f(0x2CC), sleeping_duration=f(0x240), explosive_duration=f(0x254),
+                eruptive_duration=f(0x22C), quantity_factor=f(0x224), temperature_factor=f(0x228),
+                crater_depth_factor=f(0x2AC), crater_radius_factor=f(0x2B0), current_height=f(0x220),
+                bombs_min=bmin, bombs_max=bmax, ashes_radius=f(0x294), ashes_strength=f(0x290),
+                base=f(0x2B4), pending=u(0x2C0))
+
+
 # ---------------------------------------------------------------- village repel songs
 SONG_VTABLES = {'water': 0x1016C1CC, 'lava': 0x1016C214}     # dustai objects for entities 0x20400009 / 0x2040000A
 

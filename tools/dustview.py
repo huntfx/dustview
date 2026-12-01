@@ -227,6 +227,11 @@ def live_repulsors(src):
     return out
 
 
+def volcano_state_name(state):
+    import sav_sources
+    return sav_sources.VOLCANO_STATES.get(state, str(state))
+
+
 def level_number(src):
     """Story level number of what a source shows (or None): from a model's map name (ALPHA_Map8_...),
     by matching its totems' handle IDs with the level files' totems (data/level_scripts), or else the
@@ -517,6 +522,12 @@ class LiveGame(Source):
                     import live_script, live_music
                     self.music_reader = live_music.BarReader(self.p, delta)
                     self.script_reader = live_script.Reader(self.p, delta)
+                try:                                     # volcanoes first: compare mode waits for this scan (a crater
+                    self.volcano_addrs = live_generators.volcanoes(self.p, delta)   # dug before it stays a difference)
+                    self._volcano_delta = delta
+                except Exception:
+                    pass
+                self.volcanoes_scanned = True            # read every tick by _poll_script (compare mode)
                 gens = live_generators.generators(self.p, delta)
                 self.gen_addrs = [int(g['address'], 16) for g in gens]
                 self.gens_running = sum(1 for g in gens if g['mode'] in (1, 2) and g['activity'] > 0)
@@ -564,6 +575,7 @@ class LiveGame(Source):
                 self.vec, self.sources, self.gen_addrs, self._latest_entries = None, [], [], None
                 self.gens_scanned = False                # the new level's generators are not scanned yet
                 self.script_log = {}                     # nor its script snapshots
+                self.volcano_addrs, self.volcanoes_scanned = [], False   # nor its volcanoes
                 self.__dict__.pop('seen_repulsors', None)   # the old level's repels
                 self._last_count = None
 
@@ -639,6 +651,10 @@ class LiveGame(Source):
             elif last is not None and m < last:          # a stray read: ignore it (clearing on any step back wiped the
                 return                                   # log and left compare mode without waves, findings)
             acts = r.running()
+            for a in getattr(self, 'volcano_addrs', None) or []:   # each volcano's state this tick, as an action
+                v = live_generators.volcano_at(self.p, a, self._volcano_delta)   # named 'Volcano' (timer = its
+                if v is not None:                                  # phase timer, so script_at moves it on too)
+                    acts.append(dict(v, name='Volcano', timer=v['state_timer'], duration=-1.0))
             self._script_tick = m
             self._poll_bar(m)
             log = self.__dict__.setdefault('script_log', {})
@@ -1321,7 +1337,8 @@ class CompareSource(Source):
     def _script_effects(self, G, tick):
         """The level script's TerraForming brushes and edge waves the game is running at `tick` (read from the
         game: LiveGame.script_at), applied to G in place: brushes through the game's own brush job (helper;
-        the Python copy if that fails), waves as the model's edge profiles."""
+        the Python copy if that fails), waves as the model's edge profiles. Volcanoes are simulated by the
+        model (_volcano_frame) from the game's volcano state at that tick."""
         acts = self.live.script_at(tick) if hasattr(self.live, 'script_at') else None
         last = getattr(self, '_last_acts', None)
         if acts is not None:
@@ -1336,7 +1353,7 @@ class CompareSource(Source):
             self.script_note = 'script: no running-action snapshot for this tick'
             return
         import terraform, level_schedule
-        calls, profiles = [], {}
+        calls, profiles, vsrcs, vents = [], {}, [], []
         cache = self.__dict__.setdefault('_tf_cache', {})
         for a in acts:
             if a['name'] == 'TerraForming':
@@ -1349,6 +1366,8 @@ class CompareSource(Source):
                 c = tf.call_at(a['timer'])
                 if c is not None:
                     calls.append(c)
+            elif a['name'] == 'Volcano':                    # (from the snapshot one tick earlier, below)
+                pass
             elif a['name'] in ('Wave', 'Tsunami') and a.get('direction') in level_schedule.SIDE:
                 cyc = a['name'] == 'Wave'
                 dur = a['cycle_duration'] if cyc else a['duration']
@@ -1356,6 +1375,13 @@ class CompareSource(Source):
                     t = a['timer'] % dur if (cyc and a.get('cycle')) else a['timer']
                     if t < dur:
                         level_schedule.add_wave_profile(profiles, level_schedule.SIDE[a['direction']], a['amplitude'], t, dur)
+        vacts = self.live.script_at(tick + self.VOLCANO_OFFSET) or []
+        for a in vacts:
+            if a['name'] == 'Volcano':
+                vsrc, vcalls = self._volcano_frame(G, a)
+                calls += vcalls
+                vsrcs += vsrc
+                vents.append((a['col'], a['row']))
         if calls:
             done = False
             if not self.brush_failed:
@@ -1377,8 +1403,40 @@ class CompareSource(Source):
                     terraform.apply_brush(G, c)
         if profiles:
             dustsim.apply_edges(G, self.P['BorderWaterSurfaceHeight'], profiles)
-        self.script_note = 'script from the game: %d terraforming, %d waves / tsunamis running' % (
-            sum(1 for a in acts if a['name'] == 'TerraForming'), sum(1 for a in acts if a['name'] in ('Wave', 'Tsunami')))
+        if vsrcs:                                     # the volcano's lava (the game's own entry is left out in _loop)
+            dustsim.apply_sources(G, vsrcs, self.P)
+        self._vents = vents
+        vol = [a for a in vacts if a['name'] == 'Volcano']
+        self.script_note = 'script from the game: %d terraforming, %d waves / tsunamis running%s' % (
+            sum(1 for a in acts if a['name'] == 'TerraForming'), sum(1 for a in acts if a['name'] in ('Wave', 'Tsunami')),
+            ''.join(', volcano %s %s %.0fs (model: %s)' % (a['id'], volcano_state_name(a['state']), a['timer'],
+                                                         self._volcano_note.get(a['address'], '-')) for a in vol))
+
+    _volcano_note = {}
+    VOLCANO_OFFSET = -1                            # volcanoes: the snapshot one tick before the script's (live, Story 9,
+                                                   # 2026-12-01: with the script's offset every crater frame came one
+                                                   # tick before the game's, same depth and the same final height)
+
+    def _volcano_frame(self, G, a):
+        """One frame of a volcano by the model's rules (tools/volcano.py), started from the game's volcano state
+        `a` (a 'Volcano' snapshot from LiveGame.script_at: phase, phase timer, durations and factors set by the
+        script, and the game's dice: time to the next explosion, bombs left, bomb timer). The model works out
+        the crater / ash brushes against its own ground (crater stop rule: base + height - depth) and the
+        lava (rate / temperature the game set on the frame before, as the generator emits them). Returns
+        (sources, brush calls)."""
+        import volcano
+        v = volcano.Volcano(dict(a, state_timer=a['timer']), seed=int(a['timer'] * 31) + 1)
+        v.base, v.pending = a['base'], a['pending']
+        v.rate, v.temp_editor = a['rate'], a['temperature_editor']    # the constructor zeroes these for level files
+        prev = self.__dict__.setdefault('_prev_vent', {})             # the crater check's one-frame-late ground
+        v.prev_vent = prev.get(a['address'])                           # (volcano.STALE_CRATER_CHECK)
+        srcs, calls = v.frame(volcano.FRAME, G, apply=False)
+        prev[a['address']] = v.prev_vent
+        if self._volcano_note is CompareSource._volcano_note:
+            self._volcano_note = {}
+        self._volcano_note[a['address']] = ('crater' if any(c.effect == 2 for c in calls) else
+                                            'ash' if calls else 'lava %.2f' % srcs[0]['rate'] if srcs else 'quiet')
+        return srcs, calls
 
     released = False
 
@@ -1393,6 +1451,12 @@ class CompareSource(Source):
             first = self.__dict__.setdefault('_no_reader_since', time.time())
             if time.time() - first < 15:                  # the script reader is set up in the live reader's first
                 return True                               # rounds: wait for it (not forever: 15 s)
+        if hasattr(live, 'script_at') and not getattr(live, 'volcanoes_scanned', False):
+            first = self.__dict__.setdefault('_no_volcanoes_since', time.time())
+            if time.time() - first < 20:                  # the volcano scan (~2 s) runs in the live reader's rounds: a
+                return True                               # crater dug before it would stay a difference
+        else:
+            self.__dict__.pop('_no_volcanoes_since', None)
         if getattr(live, 'script_reader', None) is not None:
             log = getattr(live, 'script_log', None)
             if not log or self.model_tick + 1 + self.SCRIPT_OFFSET < min(log):
@@ -1446,6 +1510,10 @@ class CompareSource(Source):
                 self._params_obj = self.game_params
                 self.P = {n: float(v) for n, v in zip(galileo.PARAM_NAMES, np.asarray(self.game_params, np.float32))}
             srcs = live.applied_sources()             # what the game applied this tick (fade-in, burial included)
+            vents = getattr(self, '_vents', None)
+            if vents:                                 # volcano lava comes from the model's volcano (_volcano_frame)
+                srcs = [s for s in srcs if not (s.get('temperature', 0) > 0 and any(
+                    abs(s['col'] - c) <= 1.5 and abs(s['row'] - r) <= 1.5 for c, r in vents))]
             reps = None
             if getattr(live, 'vec', None) is not None and hasattr(live, 'repel_at'):
                 reps, exact = live.repel_at(self.model_tick + 1 + self.REPEL_OFFSET, reach=60)   # the game's list

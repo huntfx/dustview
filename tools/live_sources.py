@@ -19,8 +19,60 @@ import memscan, live_check as lc, galileo as g, dustsim as m
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+try:
+    import numba
+except ImportError:
+    numba = None
+
+if numba is not None:
+    @numba.njit(cache=True, nogil=True)
+    def _label8(mask):
+        """Labels 1..n of the 8-connected components, numbered in raster order of their first cell (the same
+        numbering as _regions_python)."""
+        H, W = mask.shape
+        lab = np.zeros((H, W), np.int32)
+        stack = np.empty(H * W, np.int32)
+        n = 0
+        for y in range(H):
+            for x in range(W):
+                if not mask[y, x] or lab[y, x]:
+                    continue
+                n += 1
+                lab[y, x] = n
+                sp = 0
+                stack[sp] = y * W + x
+                sp += 1
+                while sp:
+                    sp -= 1
+                    cy, cx = stack[sp] // W, stack[sp] % W
+                    for dy in range(-1, 2):
+                        for dx in range(-1, 2):
+                            ny, nx = cy + dy, cx + dx
+                            if 0 <= ny < H and 0 <= nx < W and mask[ny, nx] and not lab[ny, nx]:
+                                lab[ny, nx] = n
+                                stack[sp] = ny * W + nx
+                                sp += 1
+        return lab, n
+
+
 def regions(mask):
-    """8-connected components of a boolean mask -> list of (ys, xs)."""
+    """8-connected components of a boolean mask -> list of (ys, xs), in raster order of each region's first
+    cell. Compiled with numba when available (~1 ms): the plain Python flood fill took ~30 ms for the ~4,000
+    cells a volcano's ash brush changes per tick, which held the GIL in DustView's live reader and left
+    compare mode's model 10-30 ticks behind during explosive phases (2026-12-01)."""
+    if numba is None:
+        return _regions_python(mask)
+    lab, n = _label8(np.ascontiguousarray(mask, np.bool_))
+    if not n:
+        return []
+    flat = lab.ravel()
+    idx = np.flatnonzero(flat)
+    idx = idx[np.argsort(flat[idx], kind='stable')]
+    cuts = np.flatnonzero(np.diff(flat[idx])) + 1
+    return [(g // mask.shape[1], g % mask.shape[1]) for g in np.split(idx, cuts)]
+
+
+def _regions_python(mask):
     lab = np.zeros(mask.shape, np.int32)
     out = []
     for y, x in zip(*np.nonzero(mask)):

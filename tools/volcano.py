@@ -48,6 +48,10 @@ import terraform
 
 FRAME = terraform.FRAME
 WARNING_DURATION = 10.0        # state 3 length, dustai 0x1015C18C
+# The crater stop check sees the vent's ground one frame late (live, Story 9, 2026-12-01: the game always digs once more
+# after the ground passes base + h - depth, e.g. 76.48 below the 76.89 line -> 75.49; Story 4's bursts were one frame
+# longer than the model's too). Where the stale height comes from in the game (engine height query) was not traced.
+STALE_CRATER_CHECK = True
 WORLD_TO_DIAMETER = 4 / 3      # 0x1015C2A0: world-unit radius -> brush diameter in cells (1 cell = 1.5 units)
 WORLD_PER_CELL = 1.5           # cell = 256 + world x 2/3 (sav_sources.statues)
 # Bombs: launch settings from Volcano_0.ai (m_bombGenerationAngleMin/Max, SpeedMin/Max; volcano +0x268..+0x274),
@@ -150,6 +154,7 @@ class Volcano:
         self.bombs = []                     # Bomb objects in flight
         self.impacts = []                   # (col, row) where bombs touched ground this frame
         self.bomb_rng = random.Random(seed + 7919)   # own draws: the phase timing stays as before
+        self.prev_vent = None               # the vent's ground at the start of the previous frame (STALE_CRATER_CHECK)
         self.log = []                       # (state timer clock, text) of phase changes, for tools
 
     # ------------------------------------------------------------ script effects
@@ -207,6 +212,9 @@ class Volcano:
         sources = [src] if src else []
         brushes = []
         T = G['T'] if G is not None else None
+        vent_now = float(T[self.row, self.col]) if T is not None else None
+        vent_check = self.prev_vent if (STALE_CRATER_CHECK and self.prev_vent is not None) else vent_now
+        self.prev_vent = vent_now
         if self.base is None and T is not None:
             self.base = float(T[self.row, self.col]) - self.height
         if self.pending and self.pending != self.state:
@@ -258,7 +266,7 @@ class Volcano:
                     radius = curve('crater_radius')(h)
                     base = self.base if self.base is not None else 0.0
                     target = base + h - self.crater_depth_factor * depth
-                    ground = float(T[self.row, self.col]) if T is not None else target + 1.0
+                    ground = vent_check if vent_check is not None else target + 1.0
                     if ground > target:
                         brushes.append(terraform.BrushCall(TEMPLATE['crater_brush'], self.col, self.row,
                                                            int(self.crater_radius_factor * radius * WORLD_TO_DIAMETER),
