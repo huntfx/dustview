@@ -137,22 +137,26 @@ class ControlPanel:
         box = self.brush_box = self._section('Brush (water, sand, rock, lava)', tab_edit)
         self.brush_radius = tk.IntVar(value=app.brush_radius)
         self.brush_strength = tk.DoubleVar(value=app.brush_strength)
-        self.lava_temperature = tk.DoubleVar(value=app.lava_temperature * 8)   # shown x 8
-        self.radius_text, self.strength_text, self.temp_text = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.vent_temperature = tk.DoubleVar(value=app.vent_temperature * 8)   # shown x 8
+        self.lava_choice = tk.StringVar(value=self._lava_key(app.lava_temperature))
+        self.radius_text, self.strength_text = tk.StringVar(), tk.StringVar()
         for label, var, text, lo, hi, cmd in (
                 ('Size ([ ])', self.brush_radius, self.radius_text, dv.BRUSH_MIN, dv.BRUSH_MAX,
                  lambda v: app.set_brush(radius=round(float(v)))),
                 ('Strength', self.brush_strength, self.strength_text, 1, 60,
-                 lambda v: app.set_brush(strength=round(float(v), 1))),
-                ('Lava heat', self.lava_temperature, self.temp_text, 100, 2040,
-                 lambda v: app.set_brush(temperature=round(float(v)) / 8))):
+                 lambda v: app.set_brush(strength=round(float(v), 1)))):
             row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
             ttk.Label(row, text=label, width=10).pack(side='left')
             ttk.Scale(row, from_=lo, to=hi, variable=var, command=cmd, takefocus=False).pack(side='left', fill='x', expand=True)
             ttk.Label(row, textvariable=text, width=7).pack(side='left')
+        ttk.Label(box, text='Lava heat (as in the game):').pack(anchor='w', pady=(4, 0))
+        for key, text, temp in dv.LAVA_BRUSH_TEMPERATURES:
+            self._radio(box, text, self.lava_choice, key,
+                        lambda t=temp: app.set_brush(temperature=t)).pack(anchor='w', padx=(10, 0))
         ttk.Label(box, text='Size = radius in cells. Strength = height added or removed per cell per second '
-                            '(a spring adds ~25); for smoothing, how fast (10: halfway to the local average in 0.2 s). Lava heat: 2040 = a vent\'s fresh lava, it hardens at 100 (the '
-                            'shipped maps hold 100-2040). The game\'s own rules: water on lava cools it to rock, lava '
+                            '(a spring adds ~25); for smoothing, how fast (10: halfway to the local average in 0.2 s). Lava heat (x 8, '
+                            'as the built-in editor): it hardens at 100; the lava power places 300, lava picked up and '
+                            'dropped by hand always lands at 120, a vent\'s fresh lava is 2040. The game\'s own rules: water on lava cools it to rock, lava '
                             'on water boils it off and hardens; sand and rock raise the ground. The fixed '
                             'border band is not edited.',
                   wraplength=250, foreground='#666').pack(fill='x', pady=(4, 0))
@@ -164,8 +168,8 @@ class ControlPanel:
         self.erate_text, self.eradius_text, self.esed_text = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.etemp_text = tk.StringVar()
         for label, var, text, lo, hi, cmd in (
-                ('Lava heat', self.lava_temperature, self.etemp_text, 100, 2040,
-                 lambda v: app.set_brush(temperature=round(float(v)) / 8)),
+                ('Lava heat', self.vent_temperature, self.etemp_text, 100, 2040,
+                 lambda v: app.set_emitter(temperature=round(float(v)) / 8)),
                 ('Rate', self.emitter_rate, self.erate_text, 0.05, 3.0,
                  lambda v: app.set_emitter(rate=round(float(v), 2))),
                 ('Radius', self.emitter_radius, self.eradius_text, dv.EMITTER_RADIUS_MIN, dv.EMITTER_RADIUS_MAX,
@@ -279,6 +283,10 @@ class ControlPanel:
 
     def _button(self, parent, text, cmd):
         return ttk.Button(parent, text=text, command=cmd, takefocus=False)
+
+    def _lava_key(self, temperature):
+        """Radio key of a brush lava temperature (simulator units), '' if it is none of the game's."""
+        return next((k for k, _, t in self.dv.LAVA_BRUSH_TEMPERATURES if abs(t - temperature) < 1e-3), '')
 
     def _radio(self, parent, text, var, value, cmd=None):
         return ttk.Radiobutton(parent, text=text, variable=var, value=value, command=cmd, takefocus=False)
@@ -411,12 +419,12 @@ class ControlPanel:
         self._put(self.brush_radius, app.brush_radius)
         self._put(self.radius_text, '%d' % app.brush_radius)
         self._put(self.strength_text, '%.1f/s' % app.brush_strength)
-        self._put(self.temp_text, '%.0f' % (app.lava_temperature * 8))
+        self._put(self.lava_choice, self._lava_key(app.lava_temperature))
         self._put(self.emitter_radius, app.emitter_radius)          # the wheel changes it
         self._put(self.erate_text, '%.2f' % app.emitter_rate)
         self._put(self.eradius_text, '%g' % app.emitter_radius)
         self._put(self.esed_text, '%.2f' % app.emitter_sediment)
-        self._put(self.etemp_text, '%.0f' % (app.lava_temperature * 8))
+        self._put(self.etemp_text, '%.0f' % (app.vent_temperature * 8))
         self._enable(self.clear_btn, model)
         want = self.source_box if app.tool in dv.EMITTER_TOOLS else self.brush_box   # one settings box at a time
         if not want.winfo_manager():

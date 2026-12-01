@@ -1614,7 +1614,13 @@ EMITTER_RADIUS_MIN, EMITTER_RADIUS_MAX = 0.5, 20.0
 TOOL_COLOURS = {'water': (120, 200, 255), 'lava': (255, 120, 40), 'sand': (240, 210, 140), 'rock': (200, 200, 200),
                 'spring': (120, 230, 255), 'drain': (170, 90, 255), 'vent': (255, 140, 30), 'lava drain': (200, 40, 60)}
 CONTROL = 0x0004                                 # Tk event.state bit for the Control key
-LAVA_TEMPERATURE = 255.0                         # internal units, as the level files' lava vents
+LAVA_TEMPERATURE = 255.0                         # internal units, as the level files' lava vents (new vents)
+# Lava brush temperatures seen in the game (simulator units; the panel shows x 8), measured live 2026-12-01
+# (findings/water-lava-sim.md "Player lava"): Breath of lava places 37.5, a handful dropped by hand is
+# always 15.0 whatever its heat when picked up, a lava vent's fresh lava is 255.
+LAVA_BRUSH_TEMPERATURES = (('breath', 'Breath of lava (300)', 37.5), ('dropped', 'Dropped by hand (120)', 15.0),
+                           ('vent', 'Lava vent, fresh (2040)', 255.0))
+LAVA_BRUSH_DEFAULT = 37.5                        # the brush stands in for the lava power
 BRUSH_MIN, BRUSH_MAX = 1, 40
 # Model mode, chosen on the Model tab. Water, lava and sand are one step in the game, so they share one choice.
 FLUID_STEP = 'model'          # the step: 'off' (no flow), 'game' (the game's own DLL step via the simstep
@@ -1849,7 +1855,8 @@ class App:
         self.flow_time, self.flow_clock = 0.0, time.time()   # flow texture time: runs with the simulation
         self.texture, self.tex_read = 'wp_foam_nofade', None   # engine texture view: entry, cell readout
         self.tool, self.brush_radius, self.brush_strength = 'inspect', 6, 10.0   # editing (model mode)
-        self.lava_temperature = LAVA_TEMPERATURE
+        self.lava_temperature = LAVA_BRUSH_DEFAULT       # brush (simulator units)
+        self.vent_temperature = LAVA_TEMPERATURE         # new lava vents
         self.emitter_rate, self.emitter_radius, self.emitter_sediment = EMITTER_RATE, EMITTER_RADIUS, 0.0
         self.slice_a = self.slice_b = None               # Slice tab: end points (row, col), the point being dragged,
         self.slice_drag, self.slice_win = None, None     # the slice window (tools/dustslice.py)
@@ -2047,7 +2054,9 @@ class App:
             self.brush_strength = float(strength)
         self.dirty = True
 
-    def set_emitter(self, rate=None, radius=None, sediment=None):
+    def set_emitter(self, rate=None, radius=None, sediment=None, temperature=None):
+        if temperature is not None:
+            self.vent_temperature = float(min(255.0, max(12.5, temperature)))   # simulator units (shown x 8)
         if rate is not None:
             self.emitter_rate = float(min(5.0, max(0.01, rate)))
         if radius is not None:
@@ -2070,7 +2079,7 @@ class App:
             return
         sign, lava = EMITTER_TOOLS[self.tool]
         s = self.src.add_source(cell[1], cell[0], self.emitter_radius, sign * self.emitter_rate,
-                                self.emitter_sediment if not lava else 0.0, self.lava_temperature if lava else 0.0)
+                                self.emitter_sediment if not lava else 0.0, self.vent_temperature if lava else 0.0)
         self.say('placed %s at col %d, row %d: %+.2f per cell per tick, radius %g' % (
             self.tool, s['col'], s['row'], s['rate'], s['radius']))
 
