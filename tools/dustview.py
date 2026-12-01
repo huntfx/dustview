@@ -50,9 +50,12 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
   O  overlays on/off: cyan spring, orange lava vent, violet water drain, dark red lava drain, grey = buried
      below 95% strength (labels show the amount applied per cell per tick, with % when reduced), white = RepulseFluid (village outposts: mode -1 pushes water, +1 lava; modelled)
   O  (toggle)          V  flip vertically     R  rotate 90 degrees
-  F  flow texture on/off (natural view): the game's water rendering rules and constants as logged from
-     the running game (tools/flowtex.py): ripple + foam textures dragged along the net outflow, foam =
-     blurred 2 x |velocity|.
+  F  game textures on/off (natural view; View tab "Game textures"): the flow texture (the game's water
+     rendering rules and constants as logged from the running game, tools/flowtex.py: ripple + foam
+     textures dragged along the net outflow, foam = blurred 2 x |velocity|), the game's sand / rock
+     textures and its grass layer for plants. Off: DustView's own plain colours.
+     View tab "Layers" (natural view): water, lava, plants, sand (off: the rock underneath, water keeps its
+     surface), rock (off: flattened to 0, so sand / water / lava show at their own thickness).
   D  terrain-change markers on/off (live only): terrain that changes in dry areas between frames,
      i.e. not caused by the simulation (moving dips, scripted terrain, powers). Magenta = lowered,
      yellow = raised; markers fade over 8 s; every spot is also logged to data/live/terrain_events_*.log
@@ -1865,6 +1868,9 @@ class App:
         self.smooth = True                               # interpolate when zoomed (False: crisp cells)
         self.ground_tex = True                           # natural view: the game's sand / rock textures
         self.show_plants = True                          # natural view: plants / fire (flowtex.SHOW_VEGETATION)
+        self.show_water = self.show_lava = True          # natural view layers (View tab "Layers"; App.view_frame)
+        self.show_sand = self.show_rock = True
+        self._layer_cache = None                         # ((frame id, layers off), filtered frame)
         self.show_limit = True                           # the game's cursor limit (tools/offmap.py), outside dimmed
         self._limit_masks, self._limit_px = {}, None     # (level, flip, rotate) -> display mask; screen-size cache
         self.drag = None                                 # (x, y, view_x0, view_y0, moved) while panning
@@ -2021,6 +2027,61 @@ class App:
     # ---- actions (keys and the control panel both call these)
     def say(self, text):
         self.message = (time.time(), text)
+
+    @property
+    def game_tex(self):
+        """Natural view drawn with the game's own textures: flow texture + sand / rock textures (+ grass layer)."""
+        return bool(self.flow_on and self.ground_tex)
+
+    @game_tex.setter
+    def game_tex(self, on):
+        self.flow_on = self.ground_tex = bool(on)
+        self.dirty = True
+
+    def view_frame(self, fr):
+        """The frame as drawn in the natural view with some layers switched off (View tab "Layers"); the frame
+        itself when all are on. Water / lava off: not drawn (their flow is dropped too). Sand off: the rock
+        underneath (ground - soft), water deeper than 0.5 keeps its surface so it is deeper there. Rock off: the rock part
+        flattened to 0, so the ground is just the sand thickness and water / lava sit on that. Cached per
+        simulation frame so the renderers' per-frame caches (grass layer, lava fade) still hold."""
+        off = (not self.show_water, not self.show_lava, not self.show_sand, not self.show_rock)
+        if fr is None or not any(off) or self.view != 'natural':
+            return fr
+        key = (id(fr), off)
+        if self._layer_cache is not None and self._layer_cache[0] == key:
+            return self._layer_cache[1]
+        import copy
+        nw, nl, ns, nr = off
+        f32 = np.float32
+        ground, soft, water, lava = fr.ground, fr.soft, fr.water, fr.lava
+        sed, temp, flux = fr.sediment, fr.temperature, fr.flux
+        if ns:                                  # real water only: thin films on dry sand would turn into deep pools
+            water = np.where(water > 0.5, water + soft, water)
+            ground, soft = ground - soft, np.zeros_like(soft)
+        if nr:
+            ground = soft.copy()
+        if nw:
+            flux = np.where(fr.water > 0, f32(0), flux)
+            water, sed = np.zeros_like(water), np.zeros_like(sed)
+        if nl:
+            flux = np.where(fr.lava > 0, f32(0), flux)
+            lava, temp = np.zeros_like(lava), np.zeros_like(temp)
+        v = copy.copy(fr)
+        c = lambda a: np.ascontiguousarray(a, f32)
+        v.ground, v.soft, v.water, v.lava = c(ground), c(soft), c(water), c(lava)
+        v.sediment, v.temperature, v.flux = c(sed), c(temp), c(flux)
+        self._layer_cache = (key, v)
+        return v
+
+    def set_layer(self, attr, on):
+        """Switch a natural-view layer (show_water / show_lava / show_plants / show_sand / show_rock)."""
+        setattr(self, attr, bool(on))
+        if attr == 'show_plants':
+            import flowtex
+            flowtex.SHOW_VEGETATION = bool(on)
+        if self.flow is not None:              # the textured view fades lava in / out on the simulation clock,
+            self.flow._lmask = None            # which stops while paused: show the change at once
+        self.dirty = True
 
     def is_model(self):
         return isinstance(self.src, ModelSource)
@@ -2393,7 +2454,7 @@ class App:
         elif k == 'o':
             self.overlay = not self.overlay
         elif k == 'f':
-            self.flow_on = not self.flow_on
+            self.game_tex = not self.game_tex
         elif k == 'd':
             self.show_events = not self.show_events
         elif k == 'v':
@@ -2599,7 +2660,7 @@ class App:
         return img
 
     def draw(self):
-        fr = self.frame
+        fr = self.view_frame(self.frame)
         self._update_terrain_level()
         flow_tex = self.view == 'engine texture' and self.texture in FLOW_TEXTURES
         if (self.view == 'natural' or flow_tex) and (self.flow is None or self.flow.s != self.scale):

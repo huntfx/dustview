@@ -210,11 +210,15 @@ class ControlPanel:
         # ---- overlays
         box = self._section('Show', tab_view)
         self.checks = {}
-        for attr, text in (('overlay', 'Sources, totems, repulsors (O)'), ('flow_on', 'Flow texture, natural view (F)'),
-                           ('ground_tex', 'Sand / rock textures, natural view'),
-                           ('show_plants', 'Plants (textured view: the game grass layer)'),
+        for attr, text in (('overlay', 'Sources, totems, repulsors (O)'),
+                           ('game_tex', "Game textures (F): water flow, sand / rock, grass"),
                            ('show_limit', "Cursor limit (the game's; outside dimmed)"),
                            ('show_events', 'Terrain-change markers, live (D)')):
+            v = self.checks[attr] = tk.BooleanVar(value=getattr(app, attr))
+            self._check(box, text, v, lambda a=attr: self._set_flag(a)).pack(anchor='w')
+        box = self._section('Layers (natural view)', tab_view)
+        for attr, text in (('show_water', 'Water'), ('show_lava', 'Lava'), ('show_plants', 'Plants / fire'),
+                           ('show_sand', 'Sand'), ('show_rock', 'Rock')):
             v = self.checks[attr] = tk.BooleanVar(value=getattr(app, attr))
             self._check(box, text, v, lambda a=attr: self._set_flag(a)).pack(anchor='w')
 
@@ -321,10 +325,10 @@ class ControlPanel:
             self.app.set_tool('inspect')
 
     def _set_flag(self, attr):
+        if attr.startswith('show_') and attr not in ('show_limit', 'show_events'):
+            self.app.set_layer(attr, self.checks[attr].get())
+            return
         setattr(self.app, attr, self.checks[attr].get())
-        if attr == 'show_plants':
-            import flowtex
-            flowtex.SHOW_VEGETATION = self.checks[attr].get()
         self.app.dirty = True
 
     def _set_texture(self):
