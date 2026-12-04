@@ -889,6 +889,7 @@ class ModelSource(Source):
                 if waves:                            # so publish them only after it
                     self.P['BorderWaterSurfaceHeight'] = sch.border_level   # tide (kept as it was while off)
             srcs, off = self._compose(level)         # minus removed / switched-off ones, plus placed ones
+            G_before = self.G                        # the vegetation step reads this (game job order, below)
             G = self._fluid_tick(srcs)
             if self.fire_trees and (self._burst_queue or any(t.get('burst') for t in self.fire_trees)):
                 self._tree_bursts()                  # fire trees ending their burning phase light their neighbours
@@ -902,7 +903,10 @@ class ModelSource(Source):
                     sch.write_back(srcs)
                 if waves and sch.profiles:
                     dustsim.apply_edges(G, sch.border_level, sch.profiles)
-            extra = self._vegetation_tick(G)
+            # the game queues its water jobs and the vegetation job side by side, both reading the grid from
+            # before the step (GalileoSimulatorWater.dll UpdateSimulatorAndDisplay; findings/vegetation-fire-layers.md
+            # "Job order"): so the plants see the ground / water of G_before, not this tick's
+            extra = self._vegetation_tick(G_before)
             with self.lock:
                 self.G, self.tick, self.sources = G, self.tick + 1, srcs
                 self.level_sources, self.off_sources = level, off
@@ -1135,8 +1139,8 @@ class ModelSource(Source):
             lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants))
 
     def _vegetation_tick(self, G):
-        """One step of the game's own vegetation / fire job on the new state (ground, sand, water from G;
-        plants from self.extra); returns a new grid holding only the new components 6 / 7 (0-5 are zero:
+        """One step of the game's own vegetation / fire job on the state before this tick's water step (ground,
+        sand, water from G, which callers pass as that state, as the game's job order has it; plants from self.extra); returns a new grid holding only the new components 6 / 7 (0-5 are zero:
         state_to_grid fills them from G, nothing else reads them; copying the whole 8-layer grid cost ~3 ms
         per tick), or None if
         vegetation is off or the helper is not available. Parameters: vegsim (species set per level:
@@ -1184,7 +1188,7 @@ class ModelSource(Source):
 
     def _vegetation_model(self, G):
         """One step of ganja_step (the Python / numba re-implementation of the game's vegetation / fire
-        step; exact against the DLL, findings/vegetation-fire-layers.md) on the new state. Returns a grid
+        step; exact against the DLL, findings/vegetation-fire-layers.md) on the state before the water step. Returns a grid
         holding the new components 6 / 7, like _vegetation_tick."""
         import ganja_step, vegsim
         name = getattr(self, 'level_name', '') or ''
@@ -1566,13 +1570,14 @@ class CompareSource(Source):
                 self._block = dustsim.erosion_block(gg[6]) if gg is not None and len(gg) > 6 else None
                 self._block_of = gg
             fluid = self.steps()[0]                   # the Model tab's choice: the game's DLL step or the model's
+            G_before = G                              # the vegetation step reads this (game job order, ModelSource._loop)
             G = dustsim.tick(dict(G, block=self._block), self.P, srcs, reps,
                              step_fn=self._game_step if fluid == 'game' else None)
             ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)
                 dustsim.apply_modifiers(G, ground, self.P)
             self._script_effects(G, self.model_tick + 1 + self.SCRIPT_OFFSET)
-            extra = self._vegetation_tick(G) if VEGETATION_STEP != 'off' else None   # the Model tab's choice
+            extra = self._vegetation_tick(G_before) if VEGETATION_STEP != 'off' else None   # the Model tab's choice
             with self.lock:
                 if self.gen == gen:                   # not re-synced meanwhile
                     self.G, self.model_tick = G, self.model_tick + 1

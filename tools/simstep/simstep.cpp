@@ -9,7 +9,8 @@
 // The worker DLL has no imports. Job 0 from sCodeAddrJob is CallbackSimulator
 // (SimulatorParam const*, __m128i* scratch, ulong unused); its scratch size comes from
 // sStackSizeJob(0) (0x12600 = SimulatorWaterIteratorContainer<9>).
-// SIMSTEP_JOB=4 runs CallbackSimulatorGanja (vegetation / fire step) instead, same arguments.
+// SIMSTEP_JOB=4 runs CallbackSimulatorGanja (vegetation / fire step) instead, same arguments
+// (1 / 2 / 3 = CallbackSimulator_First / _Mid / _Last). SIMSTEP_POISON=1: see main().
 // Build: build.bat (MSVC x86). Python wrapper: ../galileo.py
 #include <windows.h>
 #include <malloc.h>
@@ -197,6 +198,10 @@ int main(int argc, char **argv) {
     if (!readFile(argv[2], param, 0x360)) { fprintf(stderr, "cannot read %s\n", argv[2]); return 1; }
     if (!readFile(argv[3], grid[0], GRID_BYTES)) { fprintf(stderr, "cannot read %s\n", argv[3]); return 1; }
     memcpy(grid[1], grid[0], GRID_BYTES);  // rows the step skips keep their input values
+    // SIMSTEP_POISON=1: fill the output buffer with 0xFF bytes instead (use with 1 step), so the output
+    // shows which words the job writes (unwritten ones stay 0xFFFFFFFF).
+    const char *poison = getenv("SIMSTEP_POISON");
+    if (poison && *poison == '1') memset(grid[1], 0xFF, GRID_BYTES);
 
     int steps = atoi(argv[5]);
     const char *dump = argc > 6 ? argv[6] : NULL;
