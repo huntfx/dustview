@@ -264,24 +264,94 @@ def _disc(col, row, radius):
     return ys[ok], xs[ok]
 
 
-def bury_activity(G, s):
-    """The game's bury rule (dustai 0x10065DE0), for sources that carry their height ('z') and height
-    mode: mode 0 keeps a stored height that is lowered when the surface drops below it, and the source
-    fades out linearly as the ground over it rises 0..threshold (5) above that height; mode 2 rides on the
-    surface and is never buried. Without 'z' the given 'activity' (default 1) is used as is.
-    Checked live on Map 2 (ground 0.4 below / 6.4 above the stored height -> activity 1 / 0). Which
-    height lowers the stored height (here ground + fluid) is inferred, not traced."""
+CELL, ORIGIN = 1.5, -384.0      # world units per cell; world coordinate of cell 0's lower edge
+
+
+def cell_centre(c):
+    """World coordinate of a cell's centre (dustai 0x10012EE0: c x 1.5 + 0.75 - 384)."""
+    return float(np.float32(np.float32(c) * np.float32(CELL) + np.float32(0.75)) + np.float32(ORIGIN))
+
+
+def _corner(T, r0, r1, c0, c1):
+    f = np.float32
+    return (f(T[r0, c0]) + f(T[r0, c1]) + (f(T[r1, c0]) + f(T[r1, c1]))) * f(0.25)
+
+
+def ground_at(T, x, y, P=None):
+    """The ground height the game's AI measures at world point (x, y) (dustai 0x10142B20; used by the bury
+    rule and the entity height update; read 2026-12-04). The cell is col = int((x + 384) x 2/3) (clamped
+    0..511), same for the row. Its 4 corners are the mean ground of the 4 cells meeting there
+    (GalileoSimulatorWater SimulatorWater::GetTerrainSurfaceHeightQuad, slot 59; rows / cols clamped by
+    the skipped border), and the height is the plane of one of the cell's two triangles at (x, y): split
+    along the low-low / high-high diagonal when col + row is odd, along the other one when even
+    (0x10142930). Near the map edge (outer ~34 cells) it is blended towards the border: with
+    f(t) = clamp((t - 0.033203125) x 30.1176, 0, 1) over u = (x + 384 - 0.75) / 768 and v likewise,
+    w = (f(u) f(1-u) f(v) f(1-v))^2, h = max(g + (H - g) w, s + (H - s) w), g = BorderHardgroundSurfaceHeight,
+    s = BorderWaterSurfaceHeight (0x10142730; P needed only there). Uses ground (component 0) only, no water."""
+    f32 = np.float32
+    c = min(max(int(f32(f32(x) - f32(ORIGIN)) * f32(2 / 3)), 0), 511)
+    r = min(max(int(f32(f32(y) - f32(ORIGIN)) * f32(2 / 3)), 0), 511)
+    lo, hi = 2 * 16 + 2, 512 - (2 * 16 + 2) - 1          # SkipBorderSize 2: corner cells kept in 34..477
+    r0, r2 = (lo, lo + 1) if r < lo else (r - 1, r if r > hi else r + 1)
+    c0, c2 = (lo, lo + 1) if c < lo else (c - 1, c if c > hi else c + 1)
+    A, B = _corner(T, r0, r, c0, c), _corner(T, r0, r, c, c2)
+    C, D = _corner(T, r, r2, c0, c), _corner(T, r, r2, c, c2)
+    u = (float(x) - (cell_centre(c) - 0.75)) / CELL
+    v = (float(y) - (cell_centre(r) - 0.75)) / CELL
+    A, B, C, D = float(A), float(B), float(C), float(D)
+    if (c + r) & 1:                                       # diagonal A-D
+        H = A + u * (B - A) + v * (D - B) if u >= v else A + v * (C - A) + u * (D - C)
+    elif u + v >= 1:                                      # diagonal B-C, triangle B C D
+        H = D + (1 - u) * (C - D) + (1 - v) * (B - D)
+    else:                                                 # triangle A B C
+        H = A + u * (B - A) + v * (C - A)
+    fu = lambda t: min(max((t - 0.033203125) * 30.117647, 0.0), 1.0)
+    uu = min(max(float(x) + 384.0 - 0.75, 0.0), 768.0) / 768.0
+    vv = min(max(float(y) + 384.0 - 0.75, 0.0), 768.0) / 768.0
+    w = (fu(uu) * fu(1 - uu) * fu(vv) * fu(1 - vv)) ** 2
+    if w >= 1.0 or P is None:
+        return H
+    g, s = float(P['BorderHardgroundSurfaceHeight']), float(P['BorderWaterSurfaceHeight'])
+    return max(g + (H - g) * w, s + (H - s) * w)
+
+
+def source_xy(s):
+    """A source's world position: its own 'x' / 'y' (from the level file / save, or a live generator) or
+    the centre of its cell (where a script move puts a generator, dustai 0x10012EE0)."""
+    if 'x' in s and 'y' in s:
+        return s['x'], s['y']
+    return cell_centre(int(s['col'])), cell_centre(int(s['row']))
+
+
+def bury_activity(G, s, P=None):
+    """The game's bury rule (dustai 0x10065DE0, read 2026-12-04), for sources that carry their height
+    ('z') and height mode. h = ground_at(the source's world x, y): the ground interpolated over a triangle
+    of its cell, not the cell's own value. Height mode 0 keeps a stored height that is lowered to h when h
+    drops below it (and h > 0; 0x100563EC); mode 1 sits at h + the stored offset; mode 2 rides on h and is
+    never buried. activity = 1 - clamp(h - z, 0, T) / T, T = bury threshold (5). Without 'z' the given
+    'activity' (default 1) is used as is. The game works it out from the grid before the step that the
+    amount follows (live logs 2026-11-22, 92-94 % of ticks exact at the springs' true positions; the rest
+    lie between two neighbouring ticks' states). Water plays no part (it did in the model before 2026-12-04)."""
     if 'z' not in s:
         return s.get('activity', 1.0)
-    if s.get('height_mode', 2) != 0:
+    mode = s.get('height_mode', 2)
+    if mode == 2:
         return 1.0
-    r, c = int(s['row']), int(s['col'])
-    ground = float(G['T'][r, c])
-    surface = ground + abs(float(G['W'][r, c]))
-    if 0 < surface < s['z']:
-        s['z'] = surface
+    h = ground_at(G['T'], *source_xy(s), P)
+    if mode == 0:
+        if 0 < h < s['z']:
+            s['z'] = h
+        z = s['z']
+    else:
+        z = s['z'] + h
     T = s.get('bury_threshold', 5.0)
-    return 1.0 - min(max(ground - s['z'], 0.0), T) / T if T > 0 else 1.0
+    return 1.0 - min(max(h - z, 0.0), T) / T if T > 0 else 1.0
+
+
+def update_bury(G, sources, P=None):
+    """Set every source's 'activity' by the bury rule on G (the state before the step, as the game)."""
+    for s in sources:
+        s['activity'] = bury_activity(G, s, P)
 
 
 WATER_ENERGY = 8.0          # ParamF[46] WaterEnergy as the running game has it (galileo.fluid_params gives 0)
@@ -363,16 +433,15 @@ def ground_modifier(G, ys, xs, amount, soft=False):
         T[ys, xs] = np.maximum(T[ys, xs] + a, So[ys, xs]).astype(f32)
 
 
-def apply_sources(G, sources, P=None):
+def apply_sources(G, sources, P=None, bury=True):
     """Apply springs, lava vents and drains (dicts with col, row, radius, rate per cell per tick,
     sediment fraction, temperature; optional height data for the bury rule) with the game's
     modifier rules (fluid_modifier) on each source's disc (dx^2 + dy^2 <= r^2).
-    Every source's bury activity is worked out first, on G as given, then the sources are applied (as
-    modifier_calls does; the game's per-tick list already holds the final amounts, so its AI decides them
-    before any modifier runs. Inferred, not traced; until 2026-11-21 this worked them out one after the
-    other, which differed where a source sits inside another one's disc)."""
-    for s in sources:
-        s['activity'] = bury_activity(G, s)
+    With bury=True every source's bury activity is first worked out on G as given (all before any is
+    applied: the game's per-tick list already holds the final amounts); bury=False keeps the 'activity'
+    set beforehand by update_bury on the state before the step, which is what the game reads (2026-12-04)."""
+    if bury:
+        update_bury(G, sources, P)
     for s in sources:
         rate = s['rate'] * s['activity']
         if rate == 0:
@@ -737,17 +806,18 @@ def typed_fluid_args(e):
     return a, 0.0, max(float(e.get('temperature', 0.0)), 1.0)
 
 
-def modifier_calls(G, sources=(), repulsors=()):
+def modifier_calls(G, sources=(), repulsors=(), bury=True, P=None):
     """The game's own modifier calls for springs / vents / drains and RepulseFluid entries, for
     galileo.Resident.modify: [(kind, center, param)] in the order apply_sources + repulse_fluid use.
     Param = (signed rate, +-1, sediment, temperature) for the fluid modifiers (checked 2026-11-21 against
     fluid_modifier on a random grid: identical but for last-bit lava temperatures), (amount, mode, sediment,
-    0) for RepulseFluid. Sets each source's 'activity' (bury rule) on G as given, before any modifier
-    runs (as apply_sources)."""
+    0) for RepulseFluid. With bury=True sets each source's 'activity' (bury rule) on G as given, before
+    any modifier runs (as apply_sources); bury=False keeps the activity set by update_bury before the step."""
     calls = []
+    if bury:
+        update_bury(G, sources, P)
     for s in sources:
-        act = bury_activity(G, s)
-        s['activity'] = act
+        act = s.get('activity', 1.0)
         rate = float(s['rate'] * act)
         if rate == 0:
             continue
@@ -897,6 +967,7 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
     outside the ring is kept unchanged. Not modelled: tides/waves, script changes, player powers.
     step_fn(G, P) replaces step() (e.g. the game's own DLL step; it must return fresh arrays). G is not changed."""
     a, b = RING
+    update_bury(G, sources, P)                         # the game's AI reads the state before the step (2026-12-04)
     G = dict(G, T=G['T'].copy(), soft=G['soft'].copy(), W=G['W'].copy(), sed=G['sed'].copy())
     set_border_ring(G, P)                              # on copies: G may be the state a viewer is drawing (the reset ring
     out = (step_fn or step)(G, P)                      # showed up as a fake 35-unit ring difference in compare mode)
@@ -909,7 +980,7 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
             out[k][sl] = G[k][sl]
     for ys, xs in band:
         out['F'][:, ys, xs] = G['F'][:, ys, xs]
-    apply_sources(out, sources, P)
+    apply_sources(out, sources, P, bury=False)
     for e in repulsors:
         repulse_fluid(out, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
     return out

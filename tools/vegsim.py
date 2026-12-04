@@ -147,13 +147,47 @@ def run_dll(grid, steps=1, vset=0, P=None, pi=None, pu8=None, block=None, skip_b
                  ganja=ganja_block(vset) if block is None else block)
 
 
-# Species set (0-3) per level. How the game picks it is not found; these are the sets that matched the live
-# per-type table (findings/vegetation-fire-layers.md). Other levels default to 0 (a guess).
-LEVEL_SETS = {'Defi_006_BigWave': 0, 'ALPHA_Map7_TheSandSeas': 1, 'ALPHA_Map9_TheGreatCaldeira': 0}
+# Species set (0-3) = currentSeason + 2 x (display refresh rate < 59 Hz) (dustai 0x10123910: block
+# season + 2 x [VegetationInterface+0x100], 15 words each; +0x100 = [[DustManager]+0x2C]+0x280, set at
+# 0x100DDEE5 to 1 when lynutils::DisplayImplementation slot 3 (exe 0x5DEA60 -> [[0x92B4C0]+0x25F4] =
+# D3DDISPLAYMODE.RefreshRate from IDirect3D9::GetAdapterDisplayMode, 0x53EA2A) is below 59.0). The season
+# starts at 0 and is set by the level script's Season effect (0x10123EE0); every shipped Season effect fires
+# at 0 s: Story 5, Story 7, Defi_009, Defi_022 -> 1, Defi_017 -> 0 (read 2026-12-04). Matches the sets seen
+# live (findings/vegetation-fire-layers.md): Big Wave 0, Story 7 1, Story 9 0.
+REFRESH_RATE = 60           # Hz of the display the game would run on; below 59 the game uses sets 2 / 3
+LEVEL_SETS = {}             # cache: level name -> set
 
 
-def level_set(name):
-    return LEVEL_SETS.get(name, 0)
+def level_season(name):
+    """The season the level's script sets (last Season effect in its rules, nested sequences included), or 0."""
+    import sav, sav_sources, compare_sim
+    path = os.path.join(compare_sim.SAVES, name + '.sav')
+    if not name or not os.path.exists(path):
+        return 0
+    seasons = []
+
+    def walk(lst):
+        for r in lst['rules']:
+            for e in r['effects']:
+                if e['name'] == 'Season' and e.get('season') is not None:
+                    seasons.append(int(e['season']))
+                if e['name'] == 'Sequence' and e.get('list'):
+                    walk(e['list'])
+    root = sav_sources.find_root(sav.read_sav(path)[1])
+    if root:
+        walk(root)
+    return seasons[-1] if seasons else 0
+
+
+def level_set(name, refresh_rate=None):
+    """Species set the game uses on a level (see above)."""
+    rr = REFRESH_RATE if refresh_rate is None else refresh_rate
+    if name not in LEVEL_SETS:
+        try:
+            LEVEL_SETS[name] = level_season(name)
+        except Exception:
+            LEVEL_SETS[name] = 0
+    return LEVEL_SETS[name] + (2 if rr < 59 else 0)
 
 
 def fields(grid):

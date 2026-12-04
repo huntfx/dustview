@@ -89,6 +89,8 @@ class Generator:
         self.mode = g['mode']
         self.z = g.get('height', 0.0)
         self.height_mode = g.get('height_mode', 2)
+        w = g.get('world')                       # exact world position: the bury rule measures the ground there
+        self.xy = (w[0], w[1]) if w else None    # (dustsim.ground_at); None = the cell centre
         self.fade = FADE_TICKS if self.mode in (1, 2) else 0
 
     def on(self):
@@ -98,7 +100,7 @@ class Generator:
         f = min(1.0, self.fade / FADE_TICKS)
         return dict(col=self.col, row=self.row, radius=self.size / 2, rate=self.rate * f, sediment=self.sediment,
                     temperature=self.temperature, z=self.z, height_mode=self.height_mode, bury_threshold=5.0,
-                    index=self.index)
+                    index=self.index, **({'x': self.xy[0], 'y': self.xy[1]} if self.xy else {}))
 
 
 class RuleList:
@@ -216,6 +218,7 @@ class LevelSchedule:
             g.temperature, g.sediment, g.rate, g.size = e['temperature'], e['sediment'], e['rate'], e['size']
             if e['col'] is not None and e['row'] is not None and 33 <= e['col'] < 479 and 33 <= e['row'] < 479:
                 g.col, g.row = e['col'], e['row']
+                g.xy = None                      # a script move puts it on the cell centre (dustai 0x10012EE0)
                 if g.height_mode == 0 and ground is not None:
                     g.z = float(ground[g.row, g.col])
             if not was_on:

@@ -1007,6 +1007,7 @@ class ModelSource(Source):
             ev = self.__dict__.setdefault('peak_events', [])
             ev.append((time.time(), self.tick + 1, peaks))
             del ev[:-20]
+        dustsim.update_bury(self.G, srcs, self.P)   # bury rule on the state before the step, as the game (2026-12-04)
         if fluid == 'off':                       # fresh arrays: published frames keep the old ones
             G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}
         else:
@@ -1017,7 +1018,7 @@ class ModelSource(Source):
         if mods == 'game' and not (self.mods_failed or self.helper_failed):
             self._game_modifiers(G, srcs, reps)
         elif mods != 'off':
-            dustsim.apply_sources(G, srcs, self.P)
+            dustsim.apply_sources(G, srcs, self.P, bury=False)
             for e in reps:
                 dustsim.repulse_fluid(G, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
         if self.fire_trees:                      # fire trees: RemoveWater while active (after the sources, as the
@@ -1047,7 +1048,7 @@ class ModelSource(Source):
     def _game_modifiers(self, G, srcs, reps):
         """The game's own modifier code (GalileoSimulatorWater.dll) for this tick's sources and repels,
         applied to G in place through the helper. Falls back to the Python copies (and stays there)."""
-        calls = dustsim.modifier_calls(G, srcs, reps)
+        calls = dustsim.modifier_calls(G, srcs, reps, bury=False)
         if not calls:
             return
         try:
@@ -1064,7 +1065,7 @@ class ModelSource(Source):
             print('game modifiers not available, using the model:', e, flush=True)
             self.mods_failed = True
             self._helper_holds = None
-            dustsim.apply_sources(G, srcs, self.P)
+            dustsim.apply_sources(G, srcs, self.P, bury=False)
             for e in reps:
                 dustsim.repulse_fluid(G, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
 

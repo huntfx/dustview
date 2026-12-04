@@ -20,8 +20,10 @@ Per frame (fxcache 107 / 117):
   detail texture tiled 12 x across the map: ripple normal strip WaterSeqNM128 read as 8 frames of
   256 x 128 (shown square), foam Foam_D 512 x 512; final foam = saturate(foam texture x 1 x foam factor)
   (UVScrollParams.w = 1), blended towards white.
-Not from the game: the ripple shading (a brightness term instead of the game's lighting), the ripple
-frame rate (4 frames/s, not measured) .
+Ripple frames advance at 16 per second through the 8 frames, blended with the next one by the fraction
+(exe 0x453E68 / 0x4549E0: frame = int(clock x 16) mod 8, constant 16.0 at 0x89FF74, clock = engine time in
+seconds 0x929748, frozen while flag 0x8000 is set; read 2026-12-04, was a 4 /s guess).
+Not from the game: the ripple shading (a brightness term instead of the game's lighting).
 debug_image(mode) shows the inputs: 'foam' (foam factor), 'velocity' (direction as hue, speed as
 brightness), 'drag' (how far each layer's texture coordinates have been dragged).
 """
@@ -582,6 +584,8 @@ def level_colmap(level):
     return out
 
 
+RIPPLE_RATE = 16.0          # ripple frames per second of engine time (exe constant 0x89FF74)
+
 class FlowLayer:
     """Persistent state: the two UV-offset layers. update() advances them, shade() returns the display
     image (n*scale)^2 RGB (calls update), debug_image() shows the per-cell inputs."""
@@ -608,7 +612,7 @@ class FlowLayer:
         self._fkey = None
 
     def _frame(self, t):
-        f = t * 4.0                                       # ripple frame rate not measured (guess)
+        f = t * RIPPLE_RATE                               # the game's 16 frames per second (exe 0x89FF74)
         k = int(f) % len(self.frames)
         a = np.float32(f - int(f))
         return np.ascontiguousarray(self.frames[k] * (1 - a) + self.frames[(k + 1) % len(self.frames)] * a, np.float32)
