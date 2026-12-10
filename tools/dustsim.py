@@ -272,11 +272,6 @@ def cell_centre(c):
     return float(np.float32(np.float32(c) * np.float32(CELL) + np.float32(0.75)) + np.float32(ORIGIN))
 
 
-def _corner(T, r0, r1, c0, c1):
-    f = np.float32
-    return (f(T[r0, c0]) + f(T[r0, c1]) + (f(T[r1, c0]) + f(T[r1, c1]))) * f(0.25)
-
-
 def ground_at(T, x, y, P=None):
     """The ground height the game's AI measures at world point (x, y) (dustai 0x10142B20; used by the bury
     rule and the entity height update; read 2026-12-04). The cell is col = int((x + 384) x 2/3) (clamped
@@ -288,31 +283,8 @@ def ground_at(T, x, y, P=None):
     f(t) = clamp((t - 0.033203125) x 30.1176, 0, 1) over u = (x + 384 - 0.75) / 768 and v likewise,
     w = (f(u) f(1-u) f(v) f(1-v))^2, h = max(g + (H - g) w, s + (H - s) w), g = BorderHardgroundSurfaceHeight,
     s = BorderWaterSurfaceHeight (0x10142730; P needed only there). Uses ground (component 0) only, no water."""
-    f32 = np.float32
-    c = min(max(int(f32(f32(x) - f32(ORIGIN)) * f32(2 / 3)), 0), 511)
-    r = min(max(int(f32(f32(y) - f32(ORIGIN)) * f32(2 / 3)), 0), 511)
-    lo, hi = 2 * 16 + 2, 512 - (2 * 16 + 2) - 1          # SkipBorderSize 2: corner cells kept in 34..477
-    r0, r2 = (lo, lo + 1) if r < lo else (r - 1, r if r > hi else r + 1)
-    c0, c2 = (lo, lo + 1) if c < lo else (c - 1, c if c > hi else c + 1)
-    A, B = _corner(T, r0, r, c0, c), _corner(T, r0, r, c, c2)
-    C, D = _corner(T, r, r2, c0, c), _corner(T, r, r2, c, c2)
-    u = (float(x) - (cell_centre(c) - 0.75)) / CELL
-    v = (float(y) - (cell_centre(r) - 0.75)) / CELL
-    A, B, C, D = float(A), float(B), float(C), float(D)
-    if (c + r) & 1:                                       # diagonal A-D
-        H = A + u * (B - A) + v * (D - B) if u >= v else A + v * (C - A) + u * (D - C)
-    elif u + v >= 1:                                      # diagonal B-C, triangle B C D
-        H = D + (1 - u) * (C - D) + (1 - v) * (B - D)
-    else:                                                 # triangle A B C
-        H = A + u * (B - A) + v * (C - A)
-    fu = lambda t: min(max((t - 0.033203125) * 30.117647, 0.0), 1.0)
-    uu = min(max(float(x) + 384.0 - 0.75, 0.0), 768.0) / 768.0
-    vv = min(max(float(y) + 384.0 - 0.75, 0.0), 768.0) / 768.0
-    w = (fu(uu) * fu(1 - uu) * fu(vv) * fu(1 - vv)) ** 2
-    if w >= 1.0 or P is None:
-        return H
-    g, s = float(P['BorderHardgroundSurfaceHeight']), float(P['BorderWaterSurfaceHeight'])
-    return max(g + (H - g) * w, s + (H - s) * w)
+    g, sw = (float(P['BorderHardgroundSurfaceHeight']), float(P['BorderWaterSurfaceHeight'])) if P is not None else (0.0, 0.0)
+    return _nb.ground_at(np.ascontiguousarray(T, np.float32), float(x), float(y), g, sw, P is not None)
 
 
 def source_xy(s):
@@ -323,8 +295,9 @@ def source_xy(s):
     return cell_centre(int(s['col'])), cell_centre(int(s['row']))
 
 
-def bury_activity(G, s, P=None):
-    """The game's bury rule (dustai 0x10065DE0, read 2026-12-04), for sources that carry their height
+def update_bury(G, sources, P=None):
+    """Set every source's 'activity' by the game's bury rule on G (the state before the step, as the game).
+    The rule (dustai 0x10065DE0, read 2026-12-04), for sources that carry their height
     ('z') and height mode. h = ground_at(the source's world x, y): the ground interpolated over a triangle
     of its cell, not the cell's own value. Height mode 0 keeps a stored height that is lowered to h when h
     drops below it (and h > 0; 0x100563EC); mode 1 sits at h + the stored offset; mode 2 rides on h and is
@@ -332,26 +305,25 @@ def bury_activity(G, s, P=None):
     'activity' (default 1) is used as is. The game works it out from the grid before the step that the
     amount follows (live logs 2026-11-22, 92-94 % of ticks exact at the springs' true positions; the rest
     lie between two neighbouring ticks' states). Water plays no part (it did in the model before 2026-12-04)."""
-    if 'z' not in s:
-        return s.get('activity', 1.0)
-    mode = s.get('height_mode', 2)
-    if mode == 2:
-        return 1.0
-    h = ground_at(G['T'], *source_xy(s), P)
-    if mode == 0:
-        if 0 < h < s['z']:
-            s['z'] = h
-        z = s['z']
-    else:
-        z = s['z'] + h
-    T = s.get('bury_threshold', 5.0)
-    return 1.0 - min(max(h - z, 0.0), T) / T if T > 0 else 1.0
-
-
-def update_bury(G, sources, P=None):
-    """Set every source's 'activity' by the bury rule on G (the state before the step, as the game)."""
+    todo = [s for s in sources if 'z' in s and s.get('height_mode', 2) != 2]
     for s in sources:
-        s['activity'] = bury_activity(G, s, P)
+        if 'z' not in s:
+            s['activity'] = s.get('activity', 1.0)
+        elif s.get('height_mode', 2) == 2:
+            s['activity'] = 1.0
+    if not todo:
+        return
+    xy = np.array([source_xy(s) for s in todo], np.float64)
+    zs = np.array([s['z'] for s in todo], np.float64)
+    modes = np.array([s.get('height_mode', 2) for s in todo], np.int64)
+    thr = np.array([s.get('bury_threshold', 5.0) for s in todo], np.float64)
+    g, sw = (float(P['BorderHardgroundSurfaceHeight']), float(P['BorderWaterSurfaceHeight'])) if P is not None else (0.0, 0.0)
+    act = _nb.bury(np.ascontiguousarray(G['T'], np.float32), xy[:, 0].copy(), xy[:, 1].copy(), zs, modes, thr,
+                   g, sw, P is not None)
+    for s, a, z, m in zip(todo, act, zs, modes):
+        s['activity'] = float(a)
+        if m == 0:
+            s['z'] = float(z)
 
 
 WATER_ENERGY = 8.0          # ParamF[46] WaterEnergy as the running game has it (galileo.fluid_params gives 0)
@@ -374,46 +346,15 @@ def fluid_modifier(G, ys, xs, rate, sediment=0.0, temperature=0.0, P=None):
                    else ground += rate and the water loses rate x T / E (sediment kept); outflows of
                    every water cell hit become 0.
       RemoveLava:  lava cells: lava = max(lava - |rate|, 0); emptied cells become dry (temperature 0)."""
+    E, Tmax = _energy_tmax(P)
+    _nb.fluid_modifier(G['W'], G['sed'], G['T'], G['F'], np.asarray(ys), np.asarray(xs), np.float32(rate),
+                       np.float32(sediment), np.float32(temperature), E, Tmax)
+
+
+def _energy_tmax(P):
     f32 = np.float32
-    E = f32(P['WaterEnergy'] if P is not None and P.get('WaterEnergy') else WATER_ENERGY)
-    Tmax = f32(P['WaterTemperatureMax'] if P is not None and P.get('WaterTemperatureMax') else WATER_TEMPERATURE_MAX)
-    W, Sd, T, F = G['W'], G['sed'], G['T'], G['F']
-    w = W[ys, xs].astype(f32)
-    s0 = Sd[ys, xs].astype(f32)
-    rate, sediment, temperature = f32(rate), f32(sediment), f32(temperature)
-    if temperature <= 0:
-        if rate > 0:                                                    # AddWater
-            lava = w < 0
-            d = -w
-            cooled = s0 - E * rate / np.where(lava, d, f32(1))
-            harden = lava & (cooled <= Tmax)
-            newW = np.where(w > 0, w + rate, np.where(w == 0, rate,
-                   np.where(harden, d + np.maximum(f32(0), E * rate - s0 * d), w)))
-            newS = np.where(w > 0, np.minimum(s0 + rate * sediment, w), np.where(w == 0, s0, np.where(harden, f32(0), cooled)))
-            T[ys, xs] = np.where(harden, T[ys, xs] + d, T[ys, xs])
-            W[ys, xs], Sd[ys, xs] = newW.astype(f32), newS.astype(f32)
-        else:                                                           # RemoveWater
-            W[ys, xs] = np.where(w > 0, np.maximum(w + rate, f32(0)), w).astype(f32)
-            if sediment:                     # the drain's sediment setting removes sediment too (DLL, 2026-11-18)
-                Sd[ys, xs] = np.where(w > 0, np.maximum(s0 + rate * sediment, f32(0)), s0).astype(f32)
-    else:
-        if rate > 0:                                                    # AddLava
-            water = w > 0
-            h = w * E / temperature
-            some = water & (h <= rate)
-            alls = water & (h > rate)
-            T[ys, xs] = np.where(some, T[ys, xs] + h, np.where(alls, T[ys, xs] + rate, T[ys, xs]))
-            newW = np.where(alls, w - rate * temperature / E, np.where(some, -(rate - h), -(np.maximum(-w, f32(0)) + rate)))
-            newS = np.where(alls, s0, temperature)
-            W[ys, xs], Sd[ys, xs] = newW.astype(f32), newS.astype(f32)
-            if water.any():
-                F[:, ys[water], xs[water]] = 0
-        else:                                                           # RemoveLava
-            lava = w < 0
-            left = np.maximum(-w + rate, f32(0))
-            empty = lava & (left == 0)
-            W[ys, xs] = np.where(empty, f32(0), np.where(lava, -left, w)).astype(f32)
-            Sd[ys, xs] = np.where(empty, f32(0), s0).astype(f32)
+    return (f32(P['WaterEnergy'] if P is not None and P.get('WaterEnergy') else WATER_ENERGY),
+            f32(P['WaterTemperatureMax'] if P is not None and P.get('WaterTemperatureMax') else WATER_TEMPERATURE_MAX))
 
 
 def ground_modifier(G, ys, xs, amount, soft=False):
@@ -442,12 +383,21 @@ def apply_sources(G, sources, P=None, bury=True):
     set beforehand by update_bury on the state before the step, which is what the game reads (2026-12-04)."""
     if bury:
         update_bury(G, sources, P)
-    for s in sources:
-        rate = s['rate'] * s['activity']
-        if rate == 0:
-            continue
-        ys, xs = s.get('_cells') or disc(s['col'], s['row'], s['radius'])
-        fluid_modifier(G, ys, xs, rate, s.get('sediment', 0.0), s.get('temperature', 0.0), P)
+    on = [(s, s['rate'] * s['activity']) for s in sources]
+    on = [(s, r) for s, r in on if r != 0]
+    if not on:
+        return
+    cells = [s.get('_cells') or disc(s['col'], s['row'], s['radius']) for s, _ in on]
+    starts = np.zeros(len(on) + 1, np.int64)
+    np.cumsum([len(c[0]) for c in cells], out=starts[1:])
+    ys = np.concatenate([c[0] for c in cells]).astype(np.int64, copy=False)
+    xs = np.concatenate([c[1] for c in cells]).astype(np.int64, copy=False)
+    f32 = np.float32
+    rates = np.array([r for _, r in on], f32)
+    seds = np.array([s.get('sediment', 0.0) for s, _ in on], f32)
+    temps = np.array([s.get('temperature', 0.0) for s, _ in on], f32)
+    E, Tmax = _energy_tmax(P)
+    _nb.apply_sources(G['W'], G['sed'], G['T'], G['F'], ys, xs, starts, rates, seds, temps, E, Tmax)
 
 
 def apply_modifiers(G, entries, P=None):

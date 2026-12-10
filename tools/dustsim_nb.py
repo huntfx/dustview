@@ -234,3 +234,153 @@ def step(G, P):
     blk = np.zeros(G['T'].shape, np.uint8) if blk is None else np.ascontiguousarray(blk, np.uint8)
     T, So, W, sed, F = _step(a('T'), a('soft'), a('W'), a('sed'), np.ascontiguousarray(G['F'], np.int32), blk, c)
     return {'T': T, 'soft': So, 'W': W, 'sed': sed, 'F': F}
+
+
+# ---------------------------------------------------------------- springs, vents, drains (dustsim.fluid_modifier,
+# dustsim.apply_sources, dustsim.ground_at / update_bury). Compiled 2026-12-10, replacing numpy / Python versions;
+# bit-identical to them (random grids, every modifier kind; 300 ticks of Map 5 and Map 9), except the sign bit of
+# NaN results. Map 5 at its start: 3.6 ms -> 0.3 ms a tick; in a running DustView ~1 ms, almost all of it the
+# cell updates themselves (~35 active springs of up to 7,400 cells). np.maximum / np.minimum semantics kept.
+
+@numba.njit(inline='always')
+def _npmax(a, b):
+    return a if (a >= b or a != a) else b
+
+
+@numba.njit(inline='always')
+def _npmin(a, b):
+    return a if (a <= b or a != a) else b
+
+
+@numba.njit(nogil=True, cache=True)
+def fluid_modifier(W, Sd, T, F, ys, xs, rate, sediment, temperature, E, Tmax):
+    """kModifier_Fluid on the cells ys, xs (rules in dustsim.fluid_modifier). rate, sediment,
+    temperature, E, Tmax are float32; W, Sd, T float32 grids, F the int outflows (4, N, N)."""
+    z = np.float32(0.0)
+    one = np.float32(1.0)
+    for i in range(ys.shape[0]):
+        y, x = ys[i], xs[i]
+        w, s0 = W[y, x], Sd[y, x]
+        if temperature <= z:
+            if rate > z:                                            # AddWater
+                if w > z:
+                    W[y, x] = w + rate
+                    Sd[y, x] = _npmin(s0 + rate * sediment, w)
+                elif w == z:
+                    W[y, x] = rate
+                else:                                               # lava (or NaN, kept as the numpy version did)
+                    lava = w < z
+                    d = -w
+                    cooled = s0 - E * rate / (d if lava else one)
+                    if lava and cooled <= Tmax:                     # hardens, becomes water
+                        T[y, x] = T[y, x] + d
+                        W[y, x] = d + _npmax(z, E * rate - s0 * d)
+                        Sd[y, x] = z
+                    else:
+                        Sd[y, x] = cooled
+            else:                                                   # RemoveWater
+                if w > z:
+                    W[y, x] = _npmax(w + rate, z)
+                    if sediment != z:
+                        Sd[y, x] = _npmax(s0 + rate * sediment, z)
+        else:
+            if rate > z:                                            # AddLava
+                if w > z:
+                    h = w * E / temperature
+                    if h <= rate:
+                        T[y, x] = T[y, x] + h
+                        W[y, x] = -(rate - h)
+                        Sd[y, x] = temperature
+                    else:
+                        T[y, x] = T[y, x] + rate
+                        W[y, x] = w - rate * temperature / E
+                    for k in range(F.shape[0]):
+                        F[k, y, x] = 0
+                else:
+                    W[y, x] = -(_npmax(-w, z) + rate)
+                    Sd[y, x] = temperature
+            else:                                                   # RemoveLava
+                if w < z:
+                    left = _npmax(-w + rate, z)
+                    if left == z:
+                        W[y, x] = z
+                        Sd[y, x] = z
+                    else:
+                        W[y, x] = -left
+
+
+@numba.njit(nogil=True, cache=True)
+def apply_sources(W, Sd, T, F, ys, xs, starts, rates, seds, temps, E, Tmax):
+    """fluid_modifier for each source k on cells starts[k]:starts[k + 1], in list order."""
+    for k in range(rates.shape[0]):
+        a, b = starts[k], starts[k + 1]
+        fluid_modifier(W, Sd, T, F, ys[a:b], xs[a:b], rates[k], seds[k], temps[k], E, Tmax)
+
+
+@numba.njit(inline='always')
+def _cell_centre(c):
+    return np.float64(np.float32(np.float32(c) * np.float32(1.5) + np.float32(0.75)) + np.float32(-384.0))
+
+
+@numba.njit(inline='always')
+def _corner(T, r0, r1, c0, c1):
+    return (T[r0, c0] + T[r0, c1] + (T[r1, c0] + T[r1, c1])) * np.float32(0.25)
+
+
+@numba.njit(inline='always')
+def _fu(t):
+    return min(max((t - 0.033203125) * 30.117647, 0.0), 1.0)
+
+
+@numba.njit(nogil=True, cache=True)
+def ground_at(T, x, y, g, s, border):
+    """dustsim.ground_at (rules there); g, s = border hard ground / water surface, used if border."""
+    f = np.float32
+    c = min(max(int(f(f(x) - f(-384.0)) * f(2 / 3)), 0), 511)
+    r = min(max(int(f(f(y) - f(-384.0)) * f(2 / 3)), 0), 511)
+    lo, hi = 34, 477
+    if r < lo:
+        r0, r2 = lo, lo + 1
+    else:
+        r0, r2 = r - 1, (r if r > hi else r + 1)
+    if c < lo:
+        c0, c2 = lo, lo + 1
+    else:
+        c0, c2 = c - 1, (c if c > hi else c + 1)
+    A = np.float64(_corner(T, r0, r, c0, c))
+    B = np.float64(_corner(T, r0, r, c, c2))
+    C = np.float64(_corner(T, r, r2, c0, c))
+    D = np.float64(_corner(T, r, r2, c, c2))
+    u = (x - (_cell_centre(c) - 0.75)) / 1.5
+    v = (y - (_cell_centre(r) - 0.75)) / 1.5
+    if (c + r) & 1:                                       # diagonal A-D
+        H = A + u * (B - A) + v * (D - B) if u >= v else A + v * (C - A) + u * (D - C)
+    elif u + v >= 1:                                      # triangle B C D
+        H = D + (1 - u) * (C - D) + (1 - v) * (B - D)
+    else:                                                 # triangle A B C
+        H = A + u * (B - A) + v * (C - A)
+    uu = min(max(x + 384.0 - 0.75, 0.0), 768.0) / 768.0
+    vv = min(max(y + 384.0 - 0.75, 0.0), 768.0) / 768.0
+    w = _fu(uu) * _fu(1 - uu) * _fu(vv) * _fu(1 - vv)
+    w = w * w
+    if w >= 1.0 or not border:
+        return H
+    return max(g + (H - g) * w, s + (H - s) * w)
+
+
+@numba.njit(nogil=True, cache=True)
+def bury(T, xs, ys, zs, modes, thr, g, s, border):
+    """The bury rule (dustsim.update_bury) for sources with a height, mode 0 or 1. Returns the activities;
+    lowers zs in place for mode 0 as the game does."""
+    act = np.empty(xs.shape[0])
+    for k in range(xs.shape[0]):
+        h = ground_at(T, xs[k], ys[k], g, s, border)
+        if modes[k] == 0:
+            if 0 < h < zs[k]:
+                zs[k] = h
+            z = zs[k]
+        else:
+            z = zs[k] + h
+        t = thr[k]
+        act[k] = 1.0 - min(max(h - z, 0.0), t) / t if t > 0 else 1.0
+    return act
