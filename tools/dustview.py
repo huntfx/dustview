@@ -1016,8 +1016,7 @@ class ModelSource(Source):
             G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}
         else:
             ex = getattr(self, 'extra', None)    # plants as they are now: types 9 / 10 block erosion and slumping
-            blk = dustsim.erosion_block(ex[6]) if ex is not None and len(ex) > 6 else None
-            G = dustsim.tick(dict(self.G, block=blk), self.P, (), (),
+            G = dustsim.tick(dict(self.G, plants=ex[6] if ex is not None and len(ex) > 6 else None), self.P, (), (),
                              step_fn=self._game_step if fluid == 'game' and not self.helper_failed else None)
         if mods == 'game' and not (self.mods_failed or self.helper_failed):
             self._game_modifiers(G, srcs, reps)
@@ -1256,11 +1255,15 @@ class ModelSource(Source):
 
     def _any_fire(self):
         """True if any plant burns (grid component 6 bit 0x40, as dustsim.VillageRepels' fire test); None
-        without plant layers."""
+        without plant layers. The level script asks several times a tick; the plants change once a tick
+        (self.extra is replaced), so the answer is kept until they do."""
         ex = self.extra
         if ex is None or len(ex) <= 6:
             return None
-        return bool((np.asarray(ex[6]).view(np.uint32) & 0x40).any())
+        if self.__dict__.get('_fire_of') is not ex:
+            self._fire = bool((np.asarray(ex[6]).view(np.uint32) & 0x40).any())
+            self._fire_of = ex
+        return self._fire
 
     def add_totem(self, col, row):
         """Place a totem with a village (Edit tab, Totem tool; for Story 13, where the player makes the
@@ -1566,12 +1569,9 @@ class CompareSource(Source):
                 del ev[:-20]
             # plants blocking erosion / slumping (types 9 / 10): the model's own when it runs vegetation, else the game's now
             gg = self.extra if VEGETATION_STEP != 'off' else self.game.grid
-            if getattr(self, '_block_of', None) is not gg:
-                self._block = dustsim.erosion_block(gg[6]) if gg is not None and len(gg) > 6 else None
-                self._block_of = gg
             fluid = self.steps()[0]                   # the Model tab's choice: the game's DLL step or the model's
             G_before = G                              # the vegetation step reads this (game job order, ModelSource._loop)
-            G = dustsim.tick(dict(G, block=self._block), self.P, srcs, reps,
+            G = dustsim.tick(dict(G, plants=gg[6] if gg is not None and len(gg) > 6 else None), self.P, srcs, reps,
                              step_fn=self._game_step if fluid == 'game' else None)
             ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)

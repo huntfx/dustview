@@ -54,7 +54,7 @@ def _ramp(x, c, i):
 
 
 @numba.njit(parallel=True, nogil=True, cache=True)     # nogil: DustView's window keeps drawing meanwhile
-def _step(T0, So0, W0, sed0, F, blk, c):
+def _step(T0, So0, W0, sed0, F, plants, blocking, c):
     N, M = T0.shape
     z, one = f32(0), f32(1)
     T1 = np.empty_like(T0); So1 = np.empty_like(T0); H1 = np.empty_like(T0)
@@ -78,7 +78,7 @@ def _step(T0, So0, W0, sed0, F, blk, c):
             if not (wet and H <= c[SEWHM]):
                 e = z
             e = min(e, So)
-            if blk[y, x] != 0:                              # erosion-blocking plant (dustsim.erosion_block)
+            if blocking[plants[y, x] & 15] != 0:            # erosion-blocking plant (dustsim.EROSION_BLOCKING)
                 e = z
             So = So - e; T = T - e; Sd = Sd + e; H = H + e
             d = min(max(c[SDF] * (c[SDT] - v) * Sd, z), c[SDM])
@@ -144,7 +144,7 @@ def _step(T0, So0, W0, sed0, F, blk, c):
             if not share > c[ESFST]:
                 share = z
             So = So1[y, x]
-            lat = z if lava or blk[y, x] != 0 else min(max(drop, z) * share, So)
+            lat = z if lava or blocking[plants[y, x] & 15] != 0 else min(max(drop, z) * share, So)
             So = So - lat; T = T - lat
             HL = H + lat
             ratio = (Sd + lat) / HL if HL > z else z
@@ -221,6 +221,7 @@ def _step(T0, So0, W0, sed0, F, blk, c):
 
 
 _CONST_CACHE = {}
+_NO_PLANTS = np.zeros((512, 512), np.uint32)
 
 
 def step(G, P):
@@ -230,9 +231,11 @@ def step(G, P):
     if c is None:
         c = _CONST_CACHE[key] = constants(P)
     a = lambda k: np.ascontiguousarray(G[k], f32)
-    blk = G.get('block')
-    blk = np.zeros(G['T'].shape, np.uint8) if blk is None else np.ascontiguousarray(blk, np.uint8)
-    T, So, W, sed, F = _step(a('T'), a('soft'), a('W'), a('sed'), np.ascontiguousarray(G['F'], np.int32), blk, c)
+    pl = G.get('plants')                               # grid component 6: erosion-blocking plant types, looked up per cell
+    pl = _NO_PLANTS if pl is None else np.ascontiguousarray(pl).view(np.uint32)
+    from dustsim import EROSION_BLOCKING
+    T, So, W, sed, F = _step(a('T'), a('soft'), a('W'), a('sed'), np.ascontiguousarray(G['F'], np.int32), pl,
+                             EROSION_BLOCKING, c)
     return {'T': T, 'soft': So, 'W': W, 'sed': sed, 'F': F}
 
 

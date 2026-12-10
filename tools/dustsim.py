@@ -64,7 +64,7 @@ def step_numpy(G, P):
     """One full simulation step (water, sand, sediment and lava). G: dict with
     T (terrain surface), soft (soft ground), W (fluid height; negative = lava),
     sed (sediment for water / temperature for lava), F (int32[4] stored outflows, 1/256 units),
-    optional block ((N, N) uint8, erosion_block(): no erosion / slumping on those cells).
+    optional plants ((N, N) uint32 grid component 6: types in EROSION_BLOCKING stop erosion / slumping there).
     Returns a new dict in the same layout. Order follows the DLL (Step1, then flow + transport)."""
     f32 = np.float32
     T, So, F = G['T'].copy(), G['soft'].copy(), G['F']
@@ -83,7 +83,7 @@ def step_numpy(G, P):
                 0, f32(P['SoftGroundErosionMax']))
     e = np.where(wet & (H <= f32(P['SoftGroundErosionWaterHeightMax'])), e, 0)
     e = np.minimum(e, So).astype(f32)
-    blk = G.get('block')                               # erosion-blocking plants (erosion_block)
+    blk = erosion_block(G.get('plants'))               # erosion-blocking plants
     if blk is not None:
         e = np.where(blk != 0, f32(0), e).astype(f32)
     So -= e; T -= e; Sd += e; H += e
@@ -218,7 +218,7 @@ def from_grid(grid):
     lr, ud = grid[4], grid[5]
     F = np.stack([lr & 0xFFFF, lr >> 16, ud & 0xFFFF, ud >> 16]).astype(np.int32)
     return {'T': gf(0), 'soft': gf(1), 'W': gf(2), 'sed': gf(3), 'F': F,
-            'block': erosion_block(grid[6]) if grid.shape[0] > 6 else None}
+            'plants': grid[6] if grid.shape[0] > 6 else None}
 
 
 
@@ -921,7 +921,7 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
     G = dict(G, T=G['T'].copy(), soft=G['soft'].copy(), W=G['W'].copy(), sed=G['sed'].copy())
     set_border_ring(G, P)                              # on copies: G may be the state a viewer is drawing (the reset ring
     out = (step_fn or step)(G, P)                      # showed up as a fake 35-unit ring difference in compare mode)
-    out['block'] = G.get('block')                      # erosion-blocking plants: kept until the caller updates them
+    out['plants'] = G.get('plants')                    # erosion-blocking plants: kept until the caller updates them
                                                        # fresh arrays: copy the old band into them
     band = ((slice(0, a), slice(None)), (slice(b + 1, None), slice(None)),
             (slice(a, b + 1), slice(0, a)), (slice(a, b + 1), slice(b + 1, None)))

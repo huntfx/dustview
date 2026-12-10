@@ -98,7 +98,7 @@ def _rcpn(x, rt):
 
 
 @numba.njit(parallel=True, nogil=True, cache=True)
-def _step(T0, So0, W0, sed0, F, blk, c, rt, st, quant_left):
+def _step(T0, So0, W0, sed0, F, plants, blocking, c, rt, st, quant_left):
     N, M = T0.shape
     z, one = f32(0), f32(1)
     i256 = f32(1 / 256)
@@ -122,7 +122,7 @@ def _step(T0, So0, W0, sed0, F, blk, c, rt, st, quant_left):
             v = fsum * (approx.rsqrtps(H57, st) if c[C_R255] < H57 else z)
             So = z if lava else So0[y, x]
             e = min(max((c[C_SE_F] * v) + c[C_SE_TF], z), c[C_SEM])
-            if c[C_SEWHM] < H57 or blk[y, x] != 0:
+            if c[C_SEWHM] < H57 or blocking[plants[y, x] & 15] != 0:
                 e = z
             e = min(e, So)
             Sd = (z if lava else sed0[y, x]) + e
@@ -190,7 +190,7 @@ def _step(T0, So0, W0, sed0, F, blk, c, rt, st, quant_left):
             else:
                 sh = one
             So = So1[y, x]
-            lat = z if blk[y, x] != 0 else min(sh * drop, So)
+            lat = z if blocking[plants[y, x] & 15] != 0 else min(sh * drop, So)
             T2[y, x] = T - lat
             So2[y, x] = So - lat
             HL = lat + H
@@ -275,6 +275,9 @@ def _step(T0, So0, W0, sed0, F, blk, c, rt, st, quant_left):
 _CONST_CACHE = {}
 
 
+_NO_PLANTS = np.zeros((512, 512), np.uint32)
+
+
 def step(G, P, quant_left=True):
     """One step, bit-identical to the DLL on this CPU (aim). Same interface as dustsim_nb.step."""
     key = tuple(sorted((k, float(v)) for k, v in P.items() if isinstance(v, (int, float, np.floating))))
@@ -282,8 +285,10 @@ def step(G, P, quant_left=True):
     if c is None:
         c = _CONST_CACHE[key] = constants(P)
     a = lambda k: np.ascontiguousarray(G[k], f32)
-    blk = G.get('block')
-    blk = np.zeros(G['T'].shape, np.uint8) if blk is None else np.ascontiguousarray(blk, np.uint8)
-    T, So, W, sed, F = _step(a('T'), a('soft'), a('W'), a('sed'), np.ascontiguousarray(G['F'], np.int32), blk, c,
+    pl = G.get('plants')                               # grid component 6: erosion-blocking plant types, looked up per cell
+    pl = _NO_PLANTS if pl is None else np.ascontiguousarray(pl).view(np.uint32)
+    from dustsim import EROSION_BLOCKING
+    T, So, W, sed, F = _step(a('T'), a('soft'), a('W'), a('sed'), np.ascontiguousarray(G['F'], np.int32), pl,
+                             EROSION_BLOCKING, c,
                              approx.RCP_TAB, approx.RSQ_TAB, quant_left)
     return {'T': T, 'soft': So, 'W': W, 'sed': sed, 'F': F}
