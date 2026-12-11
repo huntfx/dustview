@@ -11,7 +11,7 @@ cross-section in its own window: rock, sand, water / lava, air; tools/dustslice.
 the game's behaviour, model mode: custom sea level, whole-map buttons: remove water / lava / sand / plants, swap
 water and lava, set everything on fire).
 """
-import os, sys
+import math, os, sys
 import tkinter as tk
 from tkinter import ttk, filedialog
 import level_names
@@ -228,6 +228,37 @@ class ControlPanel:
             v = self.checks[attr] = tk.BooleanVar(value=getattr(app, attr))
             self._check(box, text, v, lambda a=attr: self._set_flag(a)).pack(anchor='w')
 
+        # ---- sun and water (shading; water look in the textured natural view)
+        import flowtex
+        box = self._section('Sun and water', tab_view)
+        self.water_choices = [('From level', None)] + [
+            ('%d %s (%s)' % (i, name, levels), i) for i, (name, levels) in enumerate(zip(
+                [m for m, _ in flowtex.WATER_MATERIALS],
+                ('Story 7, 8, 10, challenges', 'Story 2, 3, 5, 9, 11', 'Story 1, 13', 'Story 6, 12', 'Story 4')))]
+        self.water_choice = tk.StringVar(value=self.water_choices[0][0])
+        row = ttk.Frame(box); row.pack(fill='x')
+        ttk.Label(row, text='Water').pack(side='left')
+        self._combo(row, self.water_choice, [t for t, _ in self.water_choices], self._water_changed, width=30).pack(
+            side='left', fill='x', expand=True, padx=(4, 0))
+        self.sun_dir, self.sun_height = tk.DoubleVar(value=dv.SUN_DEFAULT[0]), tk.DoubleVar(value=dv.SUN_DEFAULT[1])
+        self.sun_level = tk.BooleanVar(value=True)
+        self._check(box, 'Sun from level', self.sun_level, self._sun_level_toggled).pack(anchor='w', pady=(2, 0))
+        self.cloud = tk.DoubleVar(value=flowtex.WATER_CLOUD)
+        self.tilt = tk.DoubleVar(value=round(math.degrees(math.acos(1 / flowtex.WATER_VIEW_K)), 1))
+        self.look_texts = {}
+        for key, label, var, lo, hi, cmd in (
+                ('dir', 'Sun direction', self.sun_dir, 0, 360, lambda v: self._sun_changed()),
+                ('height', 'Sun height', self.sun_height, 5, 90, lambda v: self._sun_changed()),
+                ('cloud', 'Clouds', self.cloud, 0, 0.8, lambda v: self._look_changed(cloud=True)),
+                ('tilt', 'Camera tilt', self.tilt, 0, 70, lambda v: self._look_changed(tilt=True))):
+            row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
+            ttk.Label(row, text=label, width=12).pack(side='left')
+            ttk.Scale(row, from_=lo, to=hi, variable=var, command=cmd, takefocus=False).pack(side='left', fill='x', expand=True)
+            t = self.look_texts[key] = tk.StringVar()
+            ttk.Label(row, textvariable=t, width=6).pack(side='left')
+        self._button(box, 'Game defaults', self._look_defaults).pack(anchor='w', pady=(4, 0))
+        self._look_labels()
+
         # ---- display
         box = self._section('Display', tab_view)
         self.flip = tk.BooleanVar(value=app.flip)
@@ -358,6 +389,47 @@ class ControlPanel:
         elif not on_slice and self.app.tool == 'slice':
             self.app.set_tool('inspect')
 
+    def _look_labels(self):
+        self.look_texts['dir'].set('%d' % round(self.sun_dir.get()))
+        self.look_texts['height'].set('%d' % round(self.sun_height.get()))
+        self.look_texts['cloud'].set('%.2f' % self.cloud.get())
+        self.look_texts['tilt'].set('%d' % round(self.tilt.get()))
+
+    def _sun_changed(self):
+        if getattr(self, '_sun_syncing', False):
+            return
+        self.sun_level.set(False)
+        self.app.set_sun(self.sun_dir.get(), self.sun_height.get())
+        self._look_labels()
+
+    def _sun_level_toggled(self):
+        self.app.set_sun(self.sun_dir.get(), self.sun_height.get(), from_level=self.sun_level.get())
+
+    def _sync_sun(self):
+        """Show the sun in use (the level's own while 'Sun from level' is on)."""
+        sun = getattr(self.app, 'sun', None)
+        if sun and self.sun_level.get() and (round(self.sun_dir.get(), 1), round(self.sun_height.get(), 1)) != (round(sun[0], 1), round(sun[1], 1)):
+            self._sun_syncing = True
+            self.sun_dir.set(sun[0]); self.sun_height.set(sun[1])
+            self._sun_syncing = False
+            self._look_labels()
+
+    def _look_changed(self, cloud=False, tilt=False):
+        self.app.set_water_look(cloud=self.cloud.get() if cloud else None, tilt=self.tilt.get() if tilt else None)
+        self._look_labels()
+
+    def _water_changed(self):
+        choice = dict(self.water_choices)[self.water_choice.get()]
+        self.app.set_water_look(override=choice)
+
+    def _look_defaults(self):
+        self.cloud.set(0.58); self.tilt.set(60.0)
+        self.water_choice.set(self.water_choices[0][0])
+        self.sun_level.set(True)
+        self.app.set_sun(from_level=True)
+        self.app.set_water_look(override=None, cloud=0.58, tilt=60.0)
+        self._look_labels()
+
     def _set_flag(self, attr):
         if attr.startswith('show_') and attr not in ('show_limit', 'show_events'):
             self.app.set_layer(attr, self.checks[attr].get())
@@ -429,6 +501,7 @@ class ControlPanel:
     def sync(self):
         if self.tabs.select() == str(self.tab_script):
             self.script.sync()
+        self._sync_sun()
         app, dv = self.app, self.dv
         src = app.src
         model = app.is_model()

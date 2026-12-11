@@ -2220,6 +2220,40 @@ def smooth_edit(tool, col, row, radius, dt, strength=10.0):
 
 # ---------------------------------------------------------------- rendering
 LIGHT = np.array([-0.6, -0.6, 0.55]) / np.linalg.norm([-0.6, -0.6, 0.55])
+SUN_DEFAULT = (225.0, 32.64)    # LIGHT as (direction, height) in degrees: direction 0 = towards +col, 90 = towards +row
+
+
+_LEVEL_SUN = {}
+
+
+def level_sun(level):
+    """The story level's sun as (direction, height) degrees, or None (Story 7 and the challenge maps have no
+    world archive of their own): LGT_SunLight.obj in the level's Wor_<id>.lin.bf (the one holding NN.wor) stores
+    the direction the light travels as 3 floats at byte 174 (again at 238); the sun is the opposite way. Equals
+    the shaders' f4_sunDir as logged in play (Story 4, Story 10, the menu's DECOR_MENU.wor)."""
+    if level not in _LEVEL_SUN:
+        out = None
+        try:
+            import glob, struct, bf, flowtex
+            for wor in glob.glob(os.path.join(os.path.dirname(flowtex.TEX_BF), 'Wor_*.lin.bf')):
+                ix = bf.read_index(wor)
+                if level and '%02d.wor' % level in [e['name'] for e in ix]:
+                    d = bf.read_entry(wor, 'LGT_SunLight.obj')
+                    if d is not None and len(d) >= 186:
+                        x, y, z = (-c for c in struct.unpack_from('<3f', d, 174))
+                        out = (float(np.degrees(np.arctan2(y, x)) % 360), float(np.degrees(np.arcsin(max(-1.0, min(1.0, z))))))
+                    break
+        except Exception:
+            out = None
+        _LEVEL_SUN[level] = out
+    return _LEVEL_SUN[level]
+
+
+def set_sun(direction, height):
+    """Point the shading light (LIGHT, used by every natural / shaded view) at (direction, height) degrees."""
+    global LIGHT
+    a, e = np.radians(direction), np.radians(height)
+    LIGHT = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
 VIEWS = ('natural', 'height', 'water depth', 'lava temperature', 'sediment', 'flow speed', 'unexplained changes',
          'model vs game', 'engine texture')         # model vs game: needs the compare source (C)                      # engine texture: one of engine_textures.ENTRIES (App.texture)
 FLOW_TEXTURES = ('wp_velocity', 'wp_foam', 'uv_drag')   # engine textures that need the running flow layer
@@ -2964,6 +2998,36 @@ class App:
             r = max(3, self.px_per_cell())
             dr.rectangle([x - r, y - r, x + r, y + r], outline=(255, 255, 0), width=2)
 
+    def set_sun(self, direction=None, height=None, from_level=False):
+        """View tab: from_level = follow the level's own sun (level_sun; DustView's default where a level has
+        none), else the given direction / height in degrees."""
+        self.sun_from_level = from_level
+        if not from_level:
+            self.sun = (direction, height)
+            set_sun(direction, height)
+        self._apply_level_sun()
+        self.dirty = True
+
+    def _apply_level_sun(self):
+        if getattr(self, 'sun_from_level', True):
+            sun = level_sun(level_number(self.src)) or SUN_DEFAULT
+            if sun != getattr(self, 'sun', None):
+                self.sun = sun
+                set_sun(*sun)
+                self.dirty = True
+
+    def set_water_look(self, override=..., cloud=None, tilt=None):
+        """View tab: water material override (None = the level's own, 0-4), cloud shadow (0..0.8,
+        the game's average 0.58), camera tilt from vertical in degrees (view thickness = depth / cos(tilt))."""
+        import flowtex
+        if override is not ...:
+            flowtex.WATER_OVERRIDE = override
+        if cloud is not None:
+            flowtex.WATER_CLOUD = float(cloud)
+        if tilt is not None:
+            flowtex.WATER_VIEW_K = float(1 / np.cos(np.radians(min(max(tilt, 0.0), 85.0))))
+        self.dirty = True
+
     def set_flip(self, flip):
         self.flip = flip; self._make_index(); self.dirty = True
 
@@ -3402,6 +3466,7 @@ class App:
             self.flow = flowtex.FlowLayer(N, self.scale)
         if self.flow is not None:
             self.flow.set_level(level_number(self.src))
+        self._apply_level_sun()
         if self.view == 'engine texture':
             import engine_textures
             if flow_tex:

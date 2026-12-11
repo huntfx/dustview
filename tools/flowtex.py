@@ -373,7 +373,7 @@ def _lerp_at3(a, ch, y0, x0, y1, x1, fy, fx):
 @numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
 def _shade_textured(gxa, gya, sfa, oa, aa, wet, gy0, gx0, k, soft_t, hard_t, tpc, ramp, vh, vs, bump, gain, light,
                     water_tex, D, strength, foamk, frame, foam, wt, kr, kf, lmask, ltemp, lava_t, kl, cw,
-                    grass_t, gco, use_grass, out):
+                    grass_t, gco, use_grass, wuv, wramp, wsky, sed_colour, use_ramp, ripple_u, out):
     """Natural view of a grid window, per pixel: ground = the game's sand / rock textures blended by the sand
     fraction (shader 96: normal map lerp(hard, soft, s); colour = TerrainRamp at V = lerp(vh, vs, s) +
     (alpha x 2 - 1) x 0.25), lit with the cell slope + the textures' normals; then the water / lava layer
@@ -381,7 +381,11 @@ def _shade_textured(gxa, gya, sfa, oa, aa, wet, gy0, gx0, k, soft_t, hard_t, tpc
     in _shade_window. Everything per cell is interpolated between cell centres (positions computed once per
     pixel). tpc = texels per cell at the chosen mip level (soft_t, hard_t and grass_t have the same size).
     Grass (shader 96, if use_grass): colour = lerp(colour, Grass_D.rgb x GrassColorRT.rgb, saturate(2 x
-    GrassColorRT.a + Grass_D.a - 1)) before the lighting; gco = ganja.grass_color_opacity (per cell, bilinear)."""
+    GrassColorRT.a + Grass_D.a - 1)) before the lighting; gco = ganja.grass_color_opacity (per cell, bilinear).
+    use_ramp: the water colour is looked up per pixel in the level's ramp (shader 117) at the cell's (u, v)
+    (wuv, bilinear) with u shifted by ripple_u x the ripple pattern, + the sky, mixed towards the sediment colour
+    by w; the opacity stays per cell (aa: the ramp's alpha depends on v only). Otherwise oa and DustView's
+    ripple brightness."""
     H, W = out.shape[0], out.shape[1]
     n = sfa.shape[0]
     fh, fw = frame.shape
@@ -469,33 +473,60 @@ def _shade_textured(gxa, gya, sfa, oa, aa, wet, gy0, gx0, k, soft_t, hard_t, tpc
             c1 *= g
             c2 *= g
             a = _lerp_at(aa, cy0, cx0, cy1, cx1, fy, fx)
+            w = _lerp_at(wet, cy0, cx0, cy1, cx1, fy, fx) if water_tex else np.float32(0)
+            rip = np.float32(0)
+            fo = np.float32(0)
+            fk = np.float32(0)
+            st = np.float32(0)
+            if w > 0:
+                st = _lerp_at(strength, cy0, cx0, cy1, cx1, fy, fx)
+                fk = _lerp_at(foamk, cy0, cx0, cy1, cx1, fy, fx)
+                for kk in range(2):
+                    ox, oy = _bilinear2(D, kk, yc, xc)
+                    qx = x + ox
+                    qy = y + oy
+                    rip += wt[kk] * _wrap2(frame, qx * kr, qy * kr)
+                    if fk > 0:
+                        fo += wt[kk] * _wrap2(foam, qx * kf, qy * kf)
             if a > 0:
-                c0 += (_lerp_at3(oa, 0, cy0, cx0, cy1, cx1, fy, fx) - c0) * a
-                c1 += (_lerp_at3(oa, 1, cy0, cx0, cy1, cx1, fy, fx) - c1) * a
-                c2 += (_lerp_at3(oa, 2, cy0, cx0, cy1, cx1, fy, fx) - c2) * a
-            if water_tex:
-                w = _lerp_at(wet, cy0, cx0, cy1, cx1, fy, fx)
-                if w > 0:
-                    st = _lerp_at(strength, cy0, cx0, cy1, cx1, fy, fx)
-                    fk = _lerp_at(foamk, cy0, cx0, cy1, cx1, fy, fx)
-                    rip = np.float32(0)
-                    fo = np.float32(0)
-                    for kk in range(2):
-                        ox, oy = _bilinear2(D, kk, yc, xc)
-                        qx = x + ox
-                        qy = y + oy
-                        rip += wt[kk] * _wrap2(frame, qx * kr, qy * kr)
-                        if fk > 0:
-                            fo += wt[kk] * _wrap2(foam, qx * kf, qy * kf)
+                if use_ramp:                                 # shader 117: ramp per pixel, u moved by the ripples
+                    u = _lerp_at3(wuv, 0, cy0, cx0, cy1, cx1, fy, fx) + ripple_u * rip * w
+                    v = _lerp_at3(wuv, 1, cy0, cx0, cy1, cx1, fy, fx)
+                    ws = _lerp_at3(wuv, 2, cy0, cx0, cy1, cx1, fy, fx)
+                    nr2, nc2 = wramp.shape[0], wramp.shape[1]
+                    xf = min(max(u * nc2 - half, np.float32(0)), np.float32(nc2 - 1))
+                    yf = min(max(v * nr2 - half, np.float32(0)), np.float32(nr2 - 1))
+                    x0 = int(xf)
+                    y0 = int(yf)
+                    x1 = min(x0 + 1, nc2 - 1)
+                    y1 = min(y0 + 1, nr2 - 1)
+                    gx_ = xf - x0
+                    gy_ = yf - y0
+                    k255 = np.float32(255)
+                    o0 = (wramp[y0, x0, 0] * (1 - gx_) + wramp[y0, x1, 0] * gx_) * (1 - gy_) + (wramp[y1, x0, 0] * (1 - gx_) + wramp[y1, x1, 0] * gx_) * gy_ + wsky[0]
+                    o1 = (wramp[y0, x0, 1] * (1 - gx_) + wramp[y0, x1, 1] * gx_) * (1 - gy_) + (wramp[y1, x0, 1] * (1 - gx_) + wramp[y1, x1, 1] * gx_) * gy_ + wsky[1]
+                    o2 = (wramp[y0, x0, 2] * (1 - gx_) + wramp[y0, x1, 2] * gx_) * (1 - gy_) + (wramp[y1, x0, 2] * (1 - gx_) + wramp[y1, x1, 2] * gx_) * gy_ + wsky[2]
+                    o0 += (min(u * sed_colour[0] + np.float32(0.35), one) - o0) * ws
+                    o1 += (min(u * sed_colour[1] + np.float32(0.35), one) - o1) * ws
+                    o2 += (min(u * sed_colour[2] + np.float32(0.35), one) - o2) * ws
+                    c0 += (o0 * k255 - c0) * a
+                    c1 += (o1 * k255 - c1) * a
+                    c2 += (o2 * k255 - c2) * a
+                else:
+                    c0 += (_lerp_at3(oa, 0, cy0, cx0, cy1, cx1, fy, fx) - c0) * a
+                    c1 += (_lerp_at3(oa, 1, cy0, cx0, cy1, cx1, fy, fx) - c1) * a
+                    c2 += (_lerp_at3(oa, 2, cy0, cx0, cy1, cx1, fy, fx) - c2) * a
+            if w > 0:
+                if not use_ramp:                         # DustView's own ripple brightness (no ramp)
                     m = 1 + st * rip * w
                     c0 *= m
                     c1 *= m
                     c2 *= m
-                    if fk > 0:
-                        fa = min(fo * fk, one) * w
-                        c0 += (235 - c0) * fa
-                        c1 += (240 - c1) * fa
-                        c2 += (245 - c2) * fa
+                if fk > 0:
+                    fa = min(fo * fk, one) * w
+                    c0 += (235 - c0) * fa
+                    c1 += (240 - c1) * fa
+                    c2 += (245 - c2) * fa
             out[i, j, 0] = np.uint8(min(max(c0, np.float32(0)), np.float32(255)))
             out[i, j, 1] = np.uint8(min(max(c1, np.float32(0)), np.float32(255)))
             out[i, j, 2] = np.uint8(min(max(c2, np.float32(0)), np.float32(255)))
@@ -597,8 +628,13 @@ WATER_VIEW_K = 2.0          # view thickness per unit of depth: the game's camer
                             # (measured 2.17 on Story 4, 1.72 on Story 10); DustView has no camera, so one fixed value
 WATER_SKY_ELEVATION = 31.5  # deg: elevation of the reflected view ray for flat water (= that camera pitch)
 WATER_SEDIMENT_COLOR = (0.0306, 0.0255, 0.0128)   # c37 WaterSedimentColor (logged, same on both levels)
+WATER_RIPPLE_U = 0.15      # how far the ripples shift the ramp's u per unit of ripple pattern (std 1); the game shifts u
+                            # per pixel through the ripple normals' N . sun (not decoded to a number). Chosen so that moving
+                            # the cloud term no longer flashes whole areas through the ramps' bright bands (Lagoon: up to 57 %
+                            # of the water brightened in one step with one u per cell, <= 20 % from 0.12 on)
 WATER_CLOUD = 0.58          # the cloud-shadow term subtracted from the ramp's u (samp_SunCloudsWater . c65), as its
                             # average: 0.586 on Story 4, 0.569 on Story 10 (F3 dumps of the cloud texture x the logged c65)
+WATER_OVERRIDE = None       # View tab: None = the level's own material, 0-4 = that material
 _WATER_MAT_CACHE = {}
 
 
@@ -710,13 +746,14 @@ class FlowLayer:
     def water_look(self):
         """(ramp (256, 256, 4) or a (1, 1, 4) dummy, sky RGB 0..1, use_ramp) for the current level's water
         material (level_water_material; challenge maps and unknown levels: material 0)."""
-        mat = level_water_material(self.level)
-        if getattr(self, '_water_key', None) != mat or not hasattr(self, '_water_look'):
+        ov = WATER_OVERRIDE
+        mat = level_water_material(self.level) if ov is None else int(ov)
+        if getattr(self, '_water_key', None) != (mat, ov) or not hasattr(self, '_water_look'):
             ramp = load_water_ramp(mat)
             self._water_look = (ramp if ramp is not None else np.zeros((1, 1, 4), np.float32),
                                 water_sky_colour(), ramp is not None)
             self.water_material = mat
-            self._water_key = mat
+            self._water_key = (mat, ov)
         return self._water_look
 
     def _frame(self, t):
@@ -781,13 +818,13 @@ class FlowLayer:
         n = self.n
         if not hasattr(self, '_layers'):
             self._layers = (np.empty((n, n), np.float32), np.empty((n, n), np.float32), np.empty((n, n), np.float32),
-                            np.empty((n, n, 3), np.float32), np.empty((n, n), np.float32))
-        gxa, gya, sfa, oa, aa = self._layers
+                            np.empty((n, n, 3), np.float32), np.empty((n, n), np.float32), np.zeros((n, n, 3), np.float32))
+        gxa, gya, sfa, oa, aa, wuv = self._layers
         wramp, wsky, use_ramp = self.water_look()
         viewfast.natural_layers(fr.ground, fr.soft, fr.water, fr.lava, fr.sediment, fr.temperature,
                                 lava_xs, lava_cs, gxa, gya, sfa, oa, aa, False,   # lava is drawn on the ramp below
                                 wramp, wsky, np.asarray(light, np.float32), np.float32(WATER_VIEW_K),
-                                np.asarray(WATER_SEDIMENT_COLOR, np.float32), np.float32(WATER_CLOUD), use_ramp)
+                                np.asarray(WATER_SEDIMENT_COLOR, np.float32), np.float32(WATER_CLOUD), use_ramp, wuv)
         use_grass = bool(SHOW_VEGETATION and fr.grid is not None and fr.grid.shape[0] > 6 and fr.grid[6].any())
         if use_grass and getattr(self, '_gkey', None) is not fr.grid:      # once per simulation frame
             self._gco = viewfast.grass_color_opacity(fr.grid[6])   # the game's grass ground layer (shaders 113 + 96;
@@ -831,7 +868,9 @@ class FlowLayer:
                         np.asarray(light, np.float32), bool(water_tex), self.D, strength, foamk, self._frame(t),
                         self.foam, self.wt, np.float32(self.kr), np.float32(self.kf),
                         lmask, ltemp, lava_m[llev], np.float32(kl0 / 2 ** llev), cw,
-                        grass_m[level], gco, use_grass, out)
+                        grass_m[level], gco, use_grass,
+                        wuv, wramp, wsky, np.asarray(WATER_SEDIMENT_COLOR, np.float32), bool(use_ramp),
+                        np.float32(WATER_RIPPLE_U), out)
         return out
 
     DEBUG_MODES = ('foam', 'velocity', 'drag')

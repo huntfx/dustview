@@ -115,7 +115,7 @@ def render_natural(ground, soft, water, lava, sed, temp, light, lava_xs, lava_cs
 
 @numba.njit(parallel=True, nogil=True, cache=True)
 def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_out, gy_out, s_out, o_out, a_out,
-                   lava_colour, wramp, wsky, light, view_k, sed_colour, cloud, use_ramp):
+                   lava_colour, wramp, wsky, light, view_k, sed_colour, cloud, use_ramp, wuv_out):
     """The parts of render_natural, per cell, for the textured terrain (flowtex.shade_textured): surface
     gradient (gx, gy as np.gradient of ground + water + lava), sand fraction s = soft / 1.5 clamped, and the
     water + lava layer over the ground as one colour o (n, n, 3) and opacity a: render_natural's
@@ -128,7 +128,9 @@ def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_ou
     surface slope, 1.5 world units per cell, heights 1:1); sediment w = saturate(8 x 250 x sediment / depth
     / 255) (the WaterParams w channel); opacity = saturate(w + ramp alpha) x the shore fade
     saturate((0.025 t - 0.01 - 0.00786) x 43.75); colour = lerp(ramp rgb + sky, saturate(u x sed_colour
-    + 0.35), w), 0..255. Otherwise DustView's older own colours (blue, 1 - exp(-d / 2))."""
+    + 0.35), w), 0..255. wuv_out[r, c] = (u, v, w) per cell, for the per-pixel lookup in
+    flowtex._shade_textured (which shifts u by the ripples). Otherwise DustView's older own colours (blue,
+    1 - exp(-d / 2))."""
     n = ground.shape[0]
     nr, nc = wramp.shape[0], wramp.shape[1]
     for r in numba.prange(n):
@@ -179,6 +181,9 @@ def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_ou
                 ws = min(max(8.0 * 250.0 * sed[r, c] / (d * 255.0), 0.0), 1.0)
                 shore = min(max((t * 0.025 - 0.01 - 0.00786) * 43.75, 0.0), 1.0)
                 aw = min(ws + r3, 1.0) * shore
+                wuv_out[r, c, 0] = u
+                wuv_out[r, c, 1] = v
+                wuv_out[r, c, 2] = ws
                 w0 = ((r0 + wsky[0]) + (min(u * sed_colour[0] + 0.35, 1.0) - (r0 + wsky[0])) * ws) * 255.0
                 w1 = ((r1 + wsky[1]) + (min(u * sed_colour[1] + 0.35, 1.0) - (r1 + wsky[1])) * ws) * 255.0
                 w2 = ((r2 + wsky[2]) + (min(u * sed_colour[2] + 0.35, 1.0) - (r2 + wsky[2])) * ws) * 255.0
