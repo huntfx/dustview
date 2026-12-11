@@ -115,13 +115,22 @@ def render_natural(ground, soft, water, lava, sed, temp, light, lava_xs, lava_cs
 
 @numba.njit(parallel=True, nogil=True, cache=True)
 def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_out, gy_out, s_out, o_out, a_out,
-                   lava_colour=True):
+                   lava_colour, wramp, wsky, light, view_k, sed_colour, cloud, use_ramp):
     """The parts of render_natural, per cell, for the textured terrain (flowtex.shade_textured): surface
     gradient (gx, gy as np.gradient of ground + water + lava), sand fraction s = soft / 1.5 clamped, and the
     water + lava layer over the ground as one colour o (n, n, 3) and opacity a: render_natural's
     c += (w - c) * aw; c += (lava - c) * al  ==  c * (1 - a) + o * a. lava_colour False: water only (the
-    textured view draws lava on the terrain ramp, as the game's shader 97)."""
+    textured view draws lava on the terrain ramp, as the game's shader 97).
+    use_ramp: the water as the game's final water pass (fxcache shader 117) draws it: thickness
+    t = depth x view_k, ramp (the level's WaterRampAlpha texture, rows v, columns u, clamped, bilinear) at
+    v = 1 - (0.025 t - 0.01), u = 0.5 x saturate(N . light) - cloud + 0.75 (cloud = the cloud-shadow term as
+    a constant, the game's average; N from the water
+    surface slope, 1.5 world units per cell, heights 1:1); sediment w = saturate(8 x 250 x sediment / depth
+    / 255) (the WaterParams w channel); opacity = saturate(w + ramp alpha) x the shore fade
+    saturate((0.025 t - 0.01 - 0.00786) x 43.75); colour = lerp(ramp rgb + sky, saturate(u x sed_colour
+    + 0.35), w), 0..255. Otherwise DustView's older own colours (blue, 1 - exp(-d / 2))."""
     n = ground.shape[0]
+    nr, nc = wramp.shape[0], wramp.shape[1]
     for r in numba.prange(n):
         for c in range(n):
             if r == 0:
@@ -144,7 +153,36 @@ def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_ou
             w1 = 0.0
             w2 = 0.0
             d = water[r, c]
-            if d > 0:
+            if d > 0 and use_ramp:
+                t = d * view_k
+                v = 1.0 - (t * 0.025 - 0.01)
+                px = -gx / 1.5
+                py = -gy / 1.5
+                ndl = (px * light[0] + py * light[1] + light[2]) / np.sqrt(px * px + py * py + 1.0)
+                u = 0.5 * min(max(ndl, 0.0), 1.0) - cloud + 0.75
+                xf = min(max(u * nc - 0.5, 0.0), nc - 1.0)
+                yf = min(max(v * nr - 0.5, 0.0), nr - 1.0)
+                x0 = int(xf)
+                y0 = int(yf)
+                x1 = min(x0 + 1, nc - 1)
+                y1 = min(y0 + 1, nr - 1)
+                fx = xf - x0
+                fy = yf - y0
+                b00 = (1 - fx) * (1 - fy)
+                b01 = fx * (1 - fy)
+                b10 = (1 - fx) * fy
+                b11 = fx * fy
+                r0 = wramp[y0, x0, 0] * b00 + wramp[y0, x1, 0] * b01 + wramp[y1, x0, 0] * b10 + wramp[y1, x1, 0] * b11
+                r1 = wramp[y0, x0, 1] * b00 + wramp[y0, x1, 1] * b01 + wramp[y1, x0, 1] * b10 + wramp[y1, x1, 1] * b11
+                r2 = wramp[y0, x0, 2] * b00 + wramp[y0, x1, 2] * b01 + wramp[y1, x0, 2] * b10 + wramp[y1, x1, 2] * b11
+                r3 = wramp[y0, x0, 3] * b00 + wramp[y0, x1, 3] * b01 + wramp[y1, x0, 3] * b10 + wramp[y1, x1, 3] * b11
+                ws = min(max(8.0 * 250.0 * sed[r, c] / (d * 255.0), 0.0), 1.0)
+                shore = min(max((t * 0.025 - 0.01 - 0.00786) * 43.75, 0.0), 1.0)
+                aw = min(ws + r3, 1.0) * shore
+                w0 = ((r0 + wsky[0]) + (min(u * sed_colour[0] + 0.35, 1.0) - (r0 + wsky[0])) * ws) * 255.0
+                w1 = ((r1 + wsky[1]) + (min(u * sed_colour[1] + 0.35, 1.0) - (r1 + wsky[1])) * ws) * 255.0
+                w2 = ((r2 + wsky[2]) + (min(u * sed_colour[2] + 0.35, 1.0) - (r2 + wsky[2])) * ws) * 255.0
+            elif d > 0:
                 t = np.exp(-d / 10.0)
                 w0 = 18 * (1 - t) + 70 * t
                 w1 = 52 * (1 - t) + 150 * t

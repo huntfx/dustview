@@ -22,6 +22,11 @@
 //   dustdump_<pass>_s<stage>.bin next to the DLL (header: u32 width, height, format, pitch; then rows),
 //   if they can be read (managed / system-memory / dynamic textures by LockRect, render targets by
 //   GetRenderTargetData).
+// Shader 117 (the final water pass, kind "water") also logs, at each full log: its camera matrix c50-c52
+//   (ViewI), the cloud constants c65-c66, the vertex-shader constants c20-c36 last set (VS_DustConst:
+//   g_mWorld, ..., f4_sunDir c33) and the address modes of samplers 3 (water ramp) and 8 (cubemap).
+//   The terrain draw logs VS c20-c36 too (g_mWorld = how a heightfield value becomes world z).
+//   F3 also dumps cube textures, one file per face: dustdump_<pass>_s<stage>_f<face>.bin.
 
 #include <windows.h>
 #include <d3d9.h>
@@ -46,6 +51,7 @@ typedef HRESULT (STDMETHODCALLTYPE *DrawIndexedPrimitiveUPFn)(IDirect3DDevice9 *
 typedef HRESULT (STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9 *, CONST RECT *, CONST RECT *, HWND, CONST RGNDATA *);
 typedef HRESULT (STDMETHODCALLTYPE *SetPixelShaderFn)(IDirect3DDevice9 *, IDirect3DPixelShader9 *);
 typedef HRESULT (STDMETHODCALLTYPE *SetPSConstFn)(IDirect3DDevice9 *, UINT, CONST float *, UINT);
+static SetPSConstFn g_SetVSConst;           // same signature (slot 94)
 
 static CreateDeviceFn g_CreateDevice;
 static SetTextureFn g_SetTexture;
@@ -59,6 +65,7 @@ static SetPSConstFn g_SetPSConst;
 
 // ---- state shadow -----------------------------------------------------------------
 static float g_psConst[256][4];
+static float g_vsConst[256][4];
 static IDirect3DBaseTexture9 *g_tex[16];
 static IDirect3DPixelShader9 *g_curPS;
 static DWORD g_frame;
@@ -147,13 +154,12 @@ static bool Describe(IDirect3DBaseTexture9 *t, char *out, size_t n, IDirect3DTex
     return true;
 }
 
-static void DumpTexture(IDirect3DDevice9 *dev, IDirect3DTexture9 *tx, const char *pass, int stage) {
+static void DumpSurface(IDirect3DDevice9 *dev, IDirect3DSurface9 *src, const char *pass, int stage, int face) {
     D3DSURFACE_DESC d;
-    if (FAILED(tx->GetLevelDesc(0, &d))) return;
-    IDirect3DSurface9 *src = NULL, *tmp = NULL;
+    if (FAILED(src->GetDesc(&d))) { src->Release(); return; }
+    IDirect3DSurface9 *tmp = NULL;
     D3DLOCKED_RECT lr;
     bool locked = false;
-    if (FAILED(tx->GetSurfaceLevel(0, &src))) return;
     if (d.Pool != D3DPOOL_DEFAULT || (d.Usage & D3DUSAGE_DYNAMIC)) {
         locked = SUCCEEDED(src->LockRect(&lr, NULL, D3DLOCK_READONLY));
     } else if (d.Usage & D3DUSAGE_RENDERTARGET) {
@@ -165,7 +171,8 @@ static void DumpTexture(IDirect3DDevice9 *dev, IDirect3DTexture9 *tx, const char
         Log("d3d: dump %s s%d: not readable (pool %s, usage %08X)", pass, stage, PoolName(d.Pool), d.Usage);
     } else {
         char path[MAX_PATH];
-        sprintf_s(path, "%sdustdump_%s_s%d.bin", g_logDir, pass, stage);
+        if (face < 0) sprintf_s(path, "%sdustdump_%s_s%d.bin", g_logDir, pass, stage);
+        else sprintf_s(path, "%sdustdump_%s_s%d_f%d.bin", g_logDir, pass, stage, face);
         FILE *f = NULL;
         if (fopen_s(&f, path, "wb") == 0 && f) {
             UINT hdr[4] = { d.Width, d.Height, (UINT)d.Format, (UINT)lr.Pitch };
@@ -180,6 +187,23 @@ static void DumpTexture(IDirect3DDevice9 *dev, IDirect3DTexture9 *tx, const char
     }
     if (tmp) tmp->Release();
     src->Release();
+}
+
+static void DumpTexture(IDirect3DDevice9 *dev, IDirect3DTexture9 *tx, const char *pass, int stage) {
+    IDirect3DSurface9 *src = NULL;
+    if (SUCCEEDED(tx->GetSurfaceLevel(0, &src)) && src) DumpSurface(dev, src, pass, stage, -1);
+}
+
+static void DumpCube(IDirect3DDevice9 *dev, IDirect3DCubeTexture9 *cx, const char *pass, int stage) {
+    D3DSURFACE_DESC d;
+    if (FAILED(cx->GetLevelDesc(0, &d))) return;
+    char f[32]; FormatName(d.Format, f, sizeof(f));
+    Log("d3d:    s%-2d cube %p %ux%u %s %s%s levels %u", stage, cx, d.Width, d.Height, f, PoolName(d.Pool),
+        (d.Usage & D3DUSAGE_RENDERTARGET) ? " rendertarget" : "", cx->GetLevelCount());
+    for (int face = 0; face < 6; face++) {
+        IDirect3DSurface9 *src = NULL;
+        if (SUCCEEDED(cx->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 0, &src)) && src) DumpSurface(dev, src, pass, stage, face);
+    }
 }
 
 static void OnDraw(IDirect3DDevice9 *dev) {
@@ -242,6 +266,24 @@ static void OnDraw(IDirect3DDevice9 *dev) {
             for (int r = 128; r <= 135; r++)
                 Log("d3d:    c%d %12.6f %12.6f %12.6f %12.6f", r, g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
         }
+        if (kind == K_WATER || kind == K_TERRAIN) {
+            for (int r = 20; r <= 36; r++)
+                Log("d3d:    vs c%d %12.6f %12.6f %12.6f %12.6f", r, g_vsConst[r][0], g_vsConst[r][1], g_vsConst[r][2], g_vsConst[r][3]);
+        }
+        if (kind == K_WATER) {
+            for (int r = 50; r <= 52; r++)
+                Log("d3d:    c%d ViewI %12.6f %12.6f %12.6f %12.6f", r, g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
+            for (int r = 65; r <= 66; r++)
+                Log("d3d:    c%d clouds %12.6f %12.6f %12.6f %12.6f", r, g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
+            int ss[2] = { 3, 8 };
+            for (int i = 0; i < 2; i++) {
+                DWORD au = 0, av = 0, aw = 0, mn = 0, mg = 0, mp = 0;
+                dev->GetSamplerState(ss[i], D3DSAMP_ADDRESSU, &au); dev->GetSamplerState(ss[i], D3DSAMP_ADDRESSV, &av);
+                dev->GetSamplerState(ss[i], D3DSAMP_ADDRESSW, &aw); dev->GetSamplerState(ss[i], D3DSAMP_MINFILTER, &mn);
+                dev->GetSamplerState(ss[i], D3DSAMP_MAGFILTER, &mg); dev->GetSamplerState(ss[i], D3DSAMP_MIPFILTER, &mp);
+                Log("d3d:    sampler s%d address u %u v %u w %u (1 wrap, 3 clamp), filter min %u mag %u mip %u", ss[i], au, av, aw, mn, mg, mp);
+            }
+        }
         static const char *cname[7] = { "WaterTime", "SedimentColor", "UVScrollParams", "c39", "WaterNormalmapParams", "c41", "WaterDetailParams" };
         for (int r = 36; r <= 42 && kind != K_TERRAIN && kind != K_LAVA; r++)
             Log("d3d:    c%d %-20s %10.5f %10.5f %10.5f %10.5f", r, cname[r - 36], g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
@@ -250,6 +292,7 @@ static void OnDraw(IDirect3DDevice9 *dev) {
             if (Describe(g_tex[s], desc, sizeof(desc), &tx)) {
                 Log("d3d:    s%-2d %s", s, desc);
                 if (dump && tx) DumpTexture(dev, tx, kKindName[kind], s);
+                if (dump && !tx && g_tex[s]->GetType() == D3DRTYPE_CUBETEXTURE) DumpCube(dev, (IDirect3DCubeTexture9 *)g_tex[s], kKindName[kind], s);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -276,6 +319,13 @@ static HRESULT STDMETHODCALLTYPE Hk_SetPSConst(IDirect3DDevice9 *d, UINT start, 
         memcpy(g_psConst[start], v, n * 16);
     }
     return g_SetPSConst(d, start, v, count);
+}
+static HRESULT STDMETHODCALLTYPE Hk_SetVSConst(IDirect3DDevice9 *d, UINT start, CONST float *v, UINT count) {
+    if (v && start < 256) {
+        UINT n = count; if (start + n > 256) n = 256 - start;
+        memcpy(g_vsConst[start], v, n * 16);
+    }
+    return g_SetVSConst(d, start, v, count);
 }
 static HRESULT STDMETHODCALLTYPE Hk_DrawPrimitive(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, UINT b) {
     OnDraw(d); return g_DrawPrimitive(d, t, a, b);
@@ -320,7 +370,8 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateDevice(IDirect3D9 *self, UINT ad, D3DD
         Patch(vt, 84, (void *)Hk_DrawIndexedPrimitiveUP, (void **)&g_DrawIndexedPrimitiveUP);
         Patch(vt, 107, (void *)Hk_SetPixelShader, (void **)&g_SetPixelShader);
         Patch(vt, 109, (void *)Hk_SetPSConst, (void **)&g_SetPSConst);
-        Log("d3d: device vtable %p patched (Present, SetTexture, Draw*, SetPixelShader, SetPixelShaderConstantF)", vt);
+        Patch(vt, 94, (void *)Hk_SetVSConst, (void **)&g_SetVSConst);
+        Log("d3d: device vtable %p patched (Present, SetTexture, Draw*, SetPixelShader, SetPixelShaderConstantF, SetVertexShaderConstantF)", vt);
     }
     return hr;
 }

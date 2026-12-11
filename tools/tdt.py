@@ -100,9 +100,15 @@ def decode(d):
     for start in (0x2E, 0x2C, 0x2A):                    # pick the data offset that makes the size fit
         if len(d) - start >= per_slice * slices:
             break
+    # slices after the first repeat their u16 width, height before the data (as the first slice's at 0x2A),
+    # e.g. the cube map skyBox_good_orient: 6 x 128 x 128 DXT1, '80 00 80 00' between faces (checked 2026-12-11
+    # against the faces the game uploaded, hook dump)
+    stride = per_slice
+    if slices > 1 and d[start + per_slice:start + per_slice + 4] == struct.pack('<2H', w, h):
+        stride = per_slice + 4
     out = []
     for s in range(slices):
-        o = start + s * per_slice
+        o = start + s * stride
         out.append(decode_level(d[o:o + level_bytes(w, h, bpb)], w, h, fmt))
     return np.stack(out), dict(hd, data_offset=start, per_slice=per_slice, spare=len(d) - start - per_slice * slices)
 

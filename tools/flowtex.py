@@ -20,6 +20,10 @@ Per frame (fxcache 107 / 117):
   detail texture tiled 12 x across the map: ripple normal strip WaterSeqNM128 read as 8 frames of
   256 x 128 (shown square), foam Foam_D 512 x 512; final foam = saturate(foam texture x 1 x foam factor)
   (UVScrollParams.w = 1), blended towards white.
+Water body (textured view, viewfast.natural_layers; shader 117): the level's water ramp (WATER_MATERIALS,
+  picked by the level file's WaterMaterialIndex) at v = 1 - (0.025 x depth x WATER_VIEW_K - 0.01) and
+  u = 0.5 x saturate(N . light) - WATER_CLOUD + 0.75 gives opacity (alpha, + sediment) and colour (+ the sky
+  cubemap's reflection, water_sky_colour); fixed camera / sun / average cloud shadow, as DustView has none.
 Ripple frames advance at 16 per second through the 8 frames, blended with the next one by the fraction
 (exe 0x453E68 / 0x4549E0: frame = int(clock x 16) mod 8, constant 16.0 at 0x89FF74, clock = engine time in
 seconds 0x929748, frozen while flag 0x8000 is set; read 2026-12-04, was a 4 /s guess).
@@ -584,6 +588,97 @@ def level_colmap(level):
     return out
 
 
+# Water body colour / opacity (the game's final water pass, fxcache shader 117; docs/technical-notes.md
+# "Water colour and opacity"): a per-level ramp texture looked up by view thickness (v) and lighting (u),
+# plus the sky cubemap's reflection, mixed towards the sediment colour by the sediment amount.
+WATER_MATERIALS = [('Water0', 'WaterRamp_3_D'), ('Water_Lagoon', 'WaterLagoonRampe2D'), ('Water0_storm', 'water_storm'),
+                   ('Water0_acide', 'Acide_D'), ('Water0_visibility', 'water_visibility_D')]   # TerrainInterface.dgm order
+WATER_VIEW_K = 2.0          # view thickness per unit of depth: the game's camera looks 27-36 deg below the horizontal
+                            # (measured 2.17 on Story 4, 1.72 on Story 10); DustView has no camera, so one fixed value
+WATER_SKY_ELEVATION = 31.5  # deg: elevation of the reflected view ray for flat water (= that camera pitch)
+WATER_SEDIMENT_COLOR = (0.0306, 0.0255, 0.0128)   # c37 WaterSedimentColor (logged, same on both levels)
+WATER_CLOUD = 0.58          # the cloud-shadow term subtracted from the ramp's u (samp_SunCloudsWater . c65), as its
+                            # average: 0.586 on Story 4, 0.569 on Story 10 (F3 dumps of the cloud texture x the logged c65)
+_WATER_MAT_CACHE = {}
+
+
+def level_water_material(level):
+    """The level's WaterMaterialIndex (0-4, index into WATER_MATERIALS) from its level file's
+    CurrentMapParameters block (12 big-endian words, the 5th = WaterMaterialIndex); 0 (the challenge maps'
+    material) if the level is unknown or the file cannot be read. level = story level number."""
+    if level in _WATER_MAT_CACHE:
+        return _WATER_MAT_CACHE[level]
+    out = 0
+    if level:
+        try:
+            import glob, struct, sav, compare_sim
+            files = glob.glob(os.path.join(compare_sim.SAVES, 'ALPHA_Map%d_*.sav' % level))
+            files = [f for f in files if 'demo' not in os.path.basename(f).lower()] or files
+            if files:
+                _, u = sav.read_sav(files[0])
+                o = max(len(u) - 120000, 4)
+                while True:
+                    o = u.find(b'\x12\x34\x56\x78', o)
+                    if o < 0:
+                        break
+                    if struct.unpack_from('>I', u, o - 4)[0] == 60 and u[o + 52:o + 56] == b'\x87\x65\x43\x21':
+                        w = struct.unpack_from('>12I', u, o + 4)
+                        if w[4] < len(WATER_MATERIALS) and w[6] < 2:
+                            out = int(w[4])
+                            break
+                    o += 4
+        except Exception:
+            out = 0
+    _WATER_MAT_CACHE[level] = out
+    return out
+
+
+def load_water_ramp(material):
+    """(256, 256, 4) float32 0..1 RGBA of the material's ramp texture (rows = v, columns = u), or None."""
+    key = ('ramp', material)
+    if key not in _TEX_CACHE:
+        try:
+            import bf, tdt
+            px, _ = tdt.decode(bf.read_entry(TEX_BF, WATER_MATERIALS[material][1] + '.PC.tdt'))
+            _TEX_CACHE[key] = np.ascontiguousarray(px[0].astype(np.float32) / 255)
+        except Exception:
+            _TEX_CACHE[key] = None
+    return _TEX_CACHE[key]
+
+
+def water_sky_colour():
+    """Reflection of the sky cubemap (skyBox_good_orient, all five water materials) for flat water seen by
+    the game's camera: the cube averaged over every heading at WATER_SKY_ELEVATION, as RGB float32 0..1
+    (or zeros without the game files). Direct3D cube face rules, world vector used as is (z up), as shader 117."""
+    key = 'sky'
+    if key not in _TEX_CACHE:
+        out = np.zeros(3, np.float32)
+        try:
+            import bf, tdt
+            faces, _ = tdt.decode(bf.read_entry(TEX_BF, 'skyBox_good_orient.PC.tdt'))   # (6, h, w, 4): +x -x +y -y +z -z
+            faces = faces.astype(np.float32) / 255
+            h = faces.shape[1]
+            e = np.radians(WATER_SKY_ELEVATION)
+            acc = np.zeros(3, np.float32)
+            az = np.radians(np.arange(0, 360, 2.0))
+            for a in az:
+                x, y, z = np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)
+                ax = np.argmax(np.abs([x, y, z]))
+                if ax == 0:
+                    f, ma, sc, tc = (0, x, -z, -y) if x > 0 else (1, -x, z, -y)
+                elif ax == 1:
+                    f, ma, sc, tc = (2, y, x, z) if y > 0 else (3, -y, x, -z)
+                else:
+                    f, ma, sc, tc = (4, z, x, -y) if z > 0 else (5, -z, -x, -y)
+                s_, t_ = (sc / ma + 1) / 2, (tc / ma + 1) / 2
+                acc += faces[f, min(int(t_ * h), h - 1), min(int(s_ * h), h - 1), :3]
+            out = (acc / len(az)).astype(np.float32)
+        except Exception:
+            pass
+        _TEX_CACHE[key] = out
+    return _TEX_CACHE[key]
+
+
 RIPPLE_RATE = 16.0          # ripple frames per second of engine time (exe constant 0x89FF74)
 
 class FlowLayer:
@@ -610,6 +705,19 @@ class FlowLayer:
         b = level_colmap(level) if level else None
         self.border = b if b is not None else np.full((1, 1), -1, np.float32)
         self._fkey = None
+        self._water_key = None
+
+    def water_look(self):
+        """(ramp (256, 256, 4) or a (1, 1, 4) dummy, sky RGB 0..1, use_ramp) for the current level's water
+        material (level_water_material; challenge maps and unknown levels: material 0)."""
+        mat = level_water_material(self.level)
+        if getattr(self, '_water_key', None) != mat or not hasattr(self, '_water_look'):
+            ramp = load_water_ramp(mat)
+            self._water_look = (ramp if ramp is not None else np.zeros((1, 1, 4), np.float32),
+                                water_sky_colour(), ramp is not None)
+            self.water_material = mat
+            self._water_key = mat
+        return self._water_look
 
     def _frame(self, t):
         f = t * RIPPLE_RATE                               # the game's 16 frames per second (exe 0x89FF74)
@@ -675,8 +783,11 @@ class FlowLayer:
             self._layers = (np.empty((n, n), np.float32), np.empty((n, n), np.float32), np.empty((n, n), np.float32),
                             np.empty((n, n, 3), np.float32), np.empty((n, n), np.float32))
         gxa, gya, sfa, oa, aa = self._layers
+        wramp, wsky, use_ramp = self.water_look()
         viewfast.natural_layers(fr.ground, fr.soft, fr.water, fr.lava, fr.sediment, fr.temperature,
-                                lava_xs, lava_cs, gxa, gya, sfa, oa, aa, False)   # lava is drawn on the ramp below
+                                lava_xs, lava_cs, gxa, gya, sfa, oa, aa, False,   # lava is drawn on the ramp below
+                                wramp, wsky, np.asarray(light, np.float32), np.float32(WATER_VIEW_K),
+                                np.asarray(WATER_SEDIMENT_COLOR, np.float32), np.float32(WATER_CLOUD), use_ramp)
         use_grass = bool(SHOW_VEGETATION and fr.grid is not None and fr.grid.shape[0] > 6 and fr.grid[6].any())
         if use_grass and getattr(self, '_gkey', None) is not fr.grid:      # once per simulation frame
             self._gco = viewfast.grass_color_opacity(fr.grid[6])   # the game's grass ground layer (shaders 113 + 96;
