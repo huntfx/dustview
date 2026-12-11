@@ -3016,15 +3016,23 @@ class App:
                 self.sun = sun
                 set_sun(*sun)
                 self.dirty = True
+            import flowtex                         # the level's cloud-shadow term too (its .rdp c65)
+            cloud = flowtex.level_cloud(level_number(self.src))
+            if cloud is not None and abs(cloud - flowtex.WATER_CLOUD) > 1e-6:
+                flowtex.WATER_CLOUD = cloud
+                self.dirty = True
 
-    def set_water_look(self, override=..., cloud=None, tilt=None):
+    def set_water_look(self, override=..., cloud=None, tilt=None, fog=None):
         """View tab: water material override (None = the level's own, 0-4), cloud shadow (0..0.8,
-        the game's average 0.58), camera tilt from vertical in degrees (view thickness = depth / cos(tilt))."""
+        the game's average 0.58), camera tilt from vertical in degrees (view thickness = depth / cos(tilt)),
+        fog (x the level's own, flowtex.FOG_SCALE)."""
         import flowtex
         if override is not ...:
             flowtex.WATER_OVERRIDE = override
         if cloud is not None:
             flowtex.WATER_CLOUD = float(cloud)
+        if fog is not None:
+            flowtex.FOG_SCALE = float(fog)
         if tilt is not None:
             flowtex.WATER_VIEW_K = float(1 / np.cos(np.radians(min(max(tilt, 0.0), 85.0))))
         self.dirty = True
@@ -3486,9 +3494,12 @@ class App:
             (ra, ca), (rb, cb) = self.display_to_grid(y0, x0), self.display_to_grid(y0 + v, x0 + v)
             hi = self.flow.shade_textured(fr, self.flow_time, min(ra, rb), min(ca, cb), self.px_per_cell(), size,
                                           LIGHT, _LAVA_XS, _LAVA_CS, water_tex=self.flow_on)
+            import flowtex
+            sch = getattr(self.src, 'schedule', None)            # model mode: the script's RenderParam switches
+            render = tuple(getattr(sch, 'render', None) or (0,))  # (live / compare: entry 0)
+            hi = flowtex.apply_fog(hi, self.flow.level, render)  # the level's fog, evenly (flowtex.FOG_VIEW_DIST)
             if self.post_grade:                      # the game's final composite: bloom + colour curves
-                import flowtex
-                hi = flowtex.post_grade(hi, self.flow.level)     # the level's own curves where dumped
+                hi = flowtex.post_grade(hi, self.flow.level, render)   # the level's curves
             img = Image.fromarray(np.ascontiguousarray(self.orient(hi)), 'RGB')
             self.flow_drawn = time.time()
         elif self.flow_on and self.view == 'natural':

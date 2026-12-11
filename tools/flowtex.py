@@ -737,10 +737,9 @@ def _crv_table(data):
     return tuple(out)
 
 
-def post_curves(level=None, index=0):
-    """(R, G, B) 16-entry grading tables of a story level (1-13), read from the .rdp at entry `index` of its NN.mdf
-    (0 = the one live at the start) and its .crv files; the common curves where that .rdp does not switch its own on
-    (or None / unknown levels / no such entry)."""
+def _rdp_curves(level, index):
+    """The curves of entry `index` of the level's NN.mdf, or None when that .rdp has none of its own (bit 0x400 of
+    +792 clear), the entry does not exist or the files cannot be read."""
     if (level, index) in _POST_CURVES:
         return _POST_CURVES[(level, index)]
     out = None
@@ -749,29 +748,167 @@ def post_curves(level=None, index=0):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import bf
         binpc = os.path.dirname(TEX_BF)
-        if level is not None:
-            for wor in glob.glob(os.path.join(binpc, 'Wor_*.lin.bf')):
-                ix = bf.read_index(wor)
-                names = [e['name'] for e in ix]
-                if '%02d.wor' % level not in names or '%02d.mdf' % level not in names:
-                    continue
-                byk = {e['key']: e['name'] for e in ix}
-                mdf = bf.read_entry(wor, '%02d.mdf' % level)
-                o = 32 + 12 * index
-                if o + 4 > len(mdf) or struct.unpack_from('<I', mdf, o)[0] not in byk:
-                    break
-                rdp = bf.read_entry(wor, byk[struct.unpack_from('<I', mdf, o)[0]])
-                ks = [struct.unpack_from('<I', rdp, o)[0] for o in (568, 572, 576)]
-                if struct.unpack_from('<I', rdp, 792)[0] & 0x400 and all(k in byk for k in ks):
-                    out = tuple(_crv_table(bf.read_entry(wor, byk[k])) for k in ks)
+        for wor in glob.glob(os.path.join(binpc, 'Wor_*.lin.bf')) if level is not None else ():
+            ix = bf.read_index(wor)
+            names = [e['name'] for e in ix]
+            if '%02d.wor' % level not in names or '%02d.mdf' % level not in names:
+                continue
+            byk = {e['key']: e['name'] for e in ix}
+            mdf = bf.read_entry(wor, '%02d.mdf' % level)
+            o = 32 + 12 * index
+            if o + 4 > len(mdf) or struct.unpack_from('<I', mdf, o)[0] not in byk:
                 break
-        if out is None:
-            out = tuple(_crv_table(bf.read_entry(os.path.join(binpc, COMMON_RENDER_BF), n))
-                        for n in ('R.crv', 'G.crv', 'B.crv'))
+            rdp = bf.read_entry(wor, byk[struct.unpack_from('<I', mdf, o)[0]])
+            ks = [struct.unpack_from('<I', rdp, o)[0] for o in (568, 572, 576)]
+            if struct.unpack_from('<I', rdp, 792)[0] & 0x400 and all(k in byk for k in ks):
+                out = tuple(_crv_table(bf.read_entry(wor, byk[k])) for k in ks)
+            break
     except Exception:
-        out = POST_CURVES_FALLBACK
+        out = None
     _POST_CURVES[(level, index)] = out
     return out
+
+
+def common_curves():
+    """The common curves' tables (R/G/B.crv of _CommonRender), used wherever no level .rdp sets its own."""
+    if 'common' not in _POST_CURVES:
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import bf
+            path = os.path.join(os.path.dirname(TEX_BF), COMMON_RENDER_BF)
+            _POST_CURVES['common'] = tuple(_crv_table(bf.read_entry(path, n)) for n in ('R.crv', 'G.crv', 'B.crv'))
+        except Exception:
+            _POST_CURVES['common'] = POST_CURVES_FALLBACK
+    return _POST_CURVES['common']
+
+
+CLOUD_TEX_MEAN = (0.5825, 1.0)   # samp_SunCloudsWater .x / .y mean (the same texture on every level; .y is 1 everywhere)
+
+
+def level_cloud(level=None, index=0):
+    """The cloud-shadow term (cloud texture . c65, its average) of a story level: c65 = the floats at +840 / +844 of
+    the .rdp at entry `index` of NN.mdf, where (1, 0) means not set: the common value (_CommonRenderParams,
+    (0.77, 0.22)). Logged c65 matched this on Stories 3, 4, 9 and 12; Story 5 is overridden by its second world
+    (5bis_0.rdp (0.30, 0.48)) and Story 1 changed to (0.72, 0.12) ~10 s in (source not found). Ground sunlight
+    = SUN_INTENSITY x (1 - this): 0.24 left on Story 3 against 0.42 at the old fixed 0.58."""
+    key = ('cloud', level, index)
+    if key in _POST_CURVES:
+        return _POST_CURVES[key]
+    out = None
+    try:
+        import glob, struct
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import bf
+        binpc = os.path.dirname(TEX_BF)
+        def c65(d):
+            x, y = struct.unpack_from('<2f', d, 840)
+            return None if (abs(x - 1) < 1e-6 and abs(y) < 1e-6) else (x, y)
+        for wor in glob.glob(os.path.join(binpc, 'Wor_*.lin.bf')) if level is not None else ():
+            ix = bf.read_index(wor)
+            names = [e['name'] for e in ix]
+            if '%02d.wor' % level not in names or '%02d.mdf' % level not in names:
+                continue
+            byk = {e['key']: e['name'] for e in ix}
+            mdf = bf.read_entry(wor, '%02d.mdf' % level)
+            o = 32 + 12 * index
+            if o + 4 <= len(mdf) and struct.unpack_from('<I', mdf, o)[0] in byk:
+                d = bf.read_entry(wor, byk[struct.unpack_from('<I', mdf, o)[0]])
+                out = c65(d) if len(d) >= 848 else None
+            break
+        if out is None:
+            d = bf.read_entry(os.path.join(binpc, COMMON_RENDER_BF), '_CommonRenderParams.rdp')
+            out = c65(d) or (0.77, 0.22)
+        out = float(min(max(CLOUD_TEX_MEAN[0] * out[0] + CLOUD_TEX_MEAN[1] * out[1], 0.0), 1.0))
+    except Exception:
+        out = None
+    _POST_CURVES[key] = out
+    return out
+
+
+def post_curves(level=None, index=0):
+    """(R, G, B) 16-entry grading tables of entry `index` of a story level's NN.mdf (0 = the one live at the
+    start) on its own; the common curves where that .rdp sets none."""
+    return _rdp_curves(level, index) or common_curves()
+
+
+def post_curves_for(level=None, render=(0,)):
+    """The tables live while the NN.mdf entries `render` are switched on (oldest first, as
+    LevelSchedule.render keeps them): the newest one that has curves; an entry without curves keeps the ones
+    below it (Story 3 tsunami, checked); the common curves if none has any."""
+    for i in reversed(list(render)):
+        c = _rdp_curves(level, i)
+        if c:
+            return c
+    return common_curves()
+
+
+# Fog (shader 73): alpha = sat(1 - h / H) x sat((distance - start) / (end - start)) x max, colour from the .rdp
+# (+136 bytes R, G, B; +140 start, +144 end, +148 max, +196 H). DustView is seen from straight above and has no
+# camera distance, so it lays the fog evenly at one distance, FOG_VIEW_DIST: 160 units = the median fog over the
+# land of a Story 3 game frame (camera 146 up, 32 deg below the horizontal; alpha 0.20 there). Height falloff left out.
+FOG_VIEW_DIST = 160.0
+FOG_SCALE = 1.0          # View tab "Fog" (x the level's own; 0 = off)
+
+
+def _rdp_fog(level, index):
+    """(rgb 0..255, start, end, max) of entry `index` of the level's NN.mdf, or None when that .rdp sets no fog
+    (bit 0x4 of +792 clear: inferred, it is set exactly on the .rdp files with fog values), the entry does not exist
+    or the files cannot be read."""
+    key = ('fog', level, index)
+    if key in _POST_CURVES:
+        return _POST_CURVES[key]
+    out = None
+    try:
+        import glob, struct
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import bf
+        binpc = os.path.dirname(TEX_BF)
+        def fog(d):
+            if len(d) < 800 or not struct.unpack_from('<I', d, 792)[0] & 0x4:
+                return None
+            return (tuple(d[136:139]),) + struct.unpack_from('<3f', d, 140)
+        if level is None and index == -1:
+            out = fog(bf.read_entry(os.path.join(binpc, COMMON_RENDER_BF), '_CommonRenderParams.rdp'))
+        for wor in glob.glob(os.path.join(binpc, 'Wor_*.lin.bf')) if level is not None else ():
+            ix = bf.read_index(wor)
+            names = [e['name'] for e in ix]
+            if '%02d.wor' % level not in names or '%02d.mdf' % level not in names:
+                continue
+            byk = {e['key']: e['name'] for e in ix}
+            mdf = bf.read_entry(wor, '%02d.mdf' % level)
+            o = 32 + 12 * index
+            if o + 4 <= len(mdf) and struct.unpack_from('<I', mdf, o)[0] in byk:
+                out = fog(bf.read_entry(wor, byk[struct.unpack_from('<I', mdf, o)[0]]))
+            break
+    except Exception:
+        out = None
+    _POST_CURVES[key] = out
+    return out
+
+
+def level_fog(level=None, render=(0,)):
+    """(rgb float32 0..255, alpha) of the fog DustView lays over the textured natural view before grading: the
+    newest switched-on NN.mdf entry that sets fog (as the curves), else _CommonRenderParams; alpha at
+    FOG_VIEW_DIST x FOG_SCALE, 0..1. (None, 0) without the game files."""
+    f = None
+    for i in reversed(list(render)):
+        f = _rdp_fog(level, i)
+        if f:
+            break
+    f = f or _rdp_fog(None, -1)
+    if not f:
+        return None, 0.0
+    rgb, start, end, mx = f
+    a = min(max((FOG_VIEW_DIST - start) / max(end - start, 1e-3), 0.0), 1.0) * mx * FOG_SCALE
+    return np.array(rgb, np.float32), float(min(max(a, 0.0), 1.0))
+
+
+def apply_fog(img, level=None, render=(0,)):
+    """img (H, W, 3) uint8 blended towards the level's fog colour (level_fog); returns a new uint8 image."""
+    rgb, a = level_fog(level, render)
+    if rgb is None or a <= 0:
+        return img
+    return (img.astype(np.float32) * np.float32(1 - a) + rgb * np.float32(a) + np.float32(0.5)).astype(np.uint8)
 
 
 POST_THRESHOLD = (0.33, 0.35, 0.36)   # f4_Treshold (logged c2)
@@ -848,15 +985,16 @@ def _post_apply(img, bloom, q, lut, out):
                 out[y, x, c] = lut[c, v]
 
 
-def post_grade(img, level=None):
+def post_grade(img, level=None, render=(0,)):
     """The game's final composite on a finished RGB uint8 image (H, W, 3): bloom from the image itself, added,
-    then the colour curves of the story level (post_curves: from the level files). Returns a new uint8 image."""
-    key = level
+    then the colour curves of the story level with render-settings entries `render` on (post_curves_for: from
+    the level files). Returns a new uint8 image."""
+    key = post_curves_for(level, render)
     if key not in _POST_LUT:
         x = np.clip(np.arange(256) / 255.0 * 16 - 0.5, 0, 15)
         i = np.floor(x).astype(int); j = np.minimum(i + 1, 15); f = x - i
         _POST_LUT[key] = np.ascontiguousarray(np.stack([np.round(np.array(c, float)[i] * (1 - f) + np.array(c, float)[j] * f)
-                                                        for c in post_curves(key)]).astype(np.uint8))
+                                                        for c in key]).astype(np.uint8))
     img = np.ascontiguousarray(img)
     q = 4                                                      # quarter resolution, as the game
     if img.shape[0] < q or img.shape[1] < q:

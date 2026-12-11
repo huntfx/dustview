@@ -245,12 +245,14 @@ class ControlPanel:
         self._check(box, 'Sun from level', self.sun_level, self._sun_level_toggled).pack(anchor='w', pady=(2, 0))
         self.cloud = tk.DoubleVar(value=flowtex.WATER_CLOUD)
         self.tilt = tk.DoubleVar(value=round(math.degrees(math.acos(1 / flowtex.WATER_VIEW_K)), 1))
+        self.fog = tk.DoubleVar(value=flowtex.FOG_SCALE)
         self.look_texts = {}
         for key, label, var, lo, hi, cmd in (
                 ('dir', 'Sun direction', self.sun_dir, 0, 360, lambda v: self._sun_changed()),
                 ('height', 'Sun height', self.sun_height, 5, 90, lambda v: self._sun_changed()),
                 ('cloud', 'Clouds', self.cloud, 0, 0.8, lambda v: self._look_changed(cloud=True)),
-                ('tilt', 'Camera tilt', self.tilt, 0, 70, lambda v: self._look_changed(tilt=True))):
+                ('tilt', 'Camera tilt', self.tilt, 0, 70, lambda v: self._look_changed(tilt=True)),
+                ('fog', 'Fog', self.fog, 0, 3, lambda v: self._look_changed(fog=True))):
             row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
             ttk.Label(row, text=label, width=12).pack(side='left')
             ttk.Scale(row, from_=lo, to=hi, variable=var, command=cmd, takefocus=False).pack(side='left', fill='x', expand=True)
@@ -396,6 +398,7 @@ class ControlPanel:
         self.look_texts['height'].set('%d' % round(self.sun_height.get()))
         self.look_texts['cloud'].set('%.2f' % self.cloud.get())
         self.look_texts['tilt'].set('%d' % round(self.tilt.get()))
+        self.look_texts['fog'].set('x%.1f' % self.fog.get())
 
     def _sun_changed(self):
         if getattr(self, '_sun_syncing', False):
@@ -409,15 +412,20 @@ class ControlPanel:
 
     def _sync_sun(self):
         """Show the sun in use (the level's own while 'Sun from level' is on)."""
+        import flowtex
         sun = getattr(self.app, 'sun', None)
         if sun and self.sun_level.get() and (round(self.sun_dir.get(), 1), round(self.sun_height.get(), 1)) != (round(sun[0], 1), round(sun[1], 1)):
             self._sun_syncing = True
             self.sun_dir.set(sun[0]); self.sun_height.set(sun[1])
             self._sun_syncing = False
             self._look_labels()
+        if self.sun_level.get() and abs(self.cloud.get() - flowtex.WATER_CLOUD) > 1e-3:   # the level's clouds
+            self.cloud.set(flowtex.WATER_CLOUD)
+            self._look_labels()
 
-    def _look_changed(self, cloud=False, tilt=False):
-        self.app.set_water_look(cloud=self.cloud.get() if cloud else None, tilt=self.tilt.get() if tilt else None)
+    def _look_changed(self, cloud=False, tilt=False, fog=False):
+        self.app.set_water_look(cloud=self.cloud.get() if cloud else None, tilt=self.tilt.get() if tilt else None,
+                                fog=self.fog.get() if fog else None)
         self._look_labels()
 
     def _water_changed(self):
@@ -425,11 +433,14 @@ class ControlPanel:
         self.app.set_water_look(override=choice)
 
     def _look_defaults(self):
-        self.cloud.set(0.58); self.tilt.set(60.0)
+        import flowtex
+        self.tilt.set(60.0)
+        self.fog.set(1.0)
         self.water_choice.set(self.water_choices[0][0])
         self.sun_level.set(True)
         self.app.set_sun(from_level=True)
-        self.app.set_water_look(override=None, cloud=0.58, tilt=60.0)
+        self.app.set_water_look(override=None, tilt=60.0, fog=1.0)
+        self.cloud.set(flowtex.WATER_CLOUD)   # set_sun(from_level) applied the level's own
         self.checks['post_grade'].set(True); self._set_flag('post_grade')
         self._look_labels()
 

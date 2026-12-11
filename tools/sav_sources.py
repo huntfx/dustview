@@ -557,6 +557,8 @@ def effect(u, a, b):
         d.update(amplitude=f32(u, q + 12), high_duration=f32(u, q + 16), low_duration=f32(u, q + 20), transition_duration=f32(u, q + 24))
     elif name == 'GlobalRain' and b - q >= 24:        # findings/script-effects.md "GlobalRain"
         d.update(water_quantity=f32(u, q + 12), water_sediment_quantity=f32(u, q + 16), water_temperature=f32(u, q + 20))
+    elif name == 'RenderParam' and b - q >= 20:        # index into the level's NN.mdf render-settings list, 1 = on / 0 = off
+        d.update(index=u32(u, q + 12), on=u32(u, q + 16))
     elif name in ('Season', 'RepelTrigger') and b - q >= 16:
         d.update(season=u32(u, q + 12)) if name == 'Season' else d.update(song=u32(u, q + 12))
     elif name in ('Crack', 'RandomCrack') and b - q >= 12 + 8 + 68:   # findings/script-effects.md "Crack"
@@ -647,6 +649,8 @@ def describe_effect(e, gens):
         return 'Tide: sea level drops by %g over %gs, stays low %gs, rises over %gs, stays high %gs, repeating' % (
             e['amplitude'], e['transition_duration'], e['low_duration'], e['transition_duration'], e['high_duration'])
     s = e['name']
+    if e['name'] == 'RenderParam' and 'index' in e:
+        s += ' entry %d %s' % (e['index'], 'on' if e['on'] else 'off')
     if 'target' in e:
         s += ' ' + e['target']
     d = e.get('duration', -1)

@@ -171,6 +171,8 @@ class LevelSchedule:
         self.rains, self.rain_sources = [], []            # GlobalRain effects (tools/script_effects.py), this tick's rain
         self.cracks = []                                  # running Crack effects: ground writes, apply_grid(G) after the step
         self.repel_triggers = []                          # running RepelTrigger effects (forced_songs)
+        self.render = [0]                                 # RenderParam: NN.mdf entries switched on, oldest first
+        self.render_timed = []                            # [index, seconds left] of RenderParam effects with a Duration
 
     # ---------------------------------------------------------------- conditions
     def _cond_start(self, c):
@@ -304,6 +306,9 @@ class LevelSchedule:
             else:
                 self._log('RepelTrigger: %s song of every village forced on for %gs' % (obj.kind, obj.duration))
             return
+        if name == 'RenderParam' and 'index' in e:
+            self._render_param(e['index'], e['on'], e.get('duration', -1.0))
+            return
         if name == 'Cinematic':                           # no cinematics here: count it as ended after its Duration
             import script_conditions
             cid = script_conditions.cinematic_id(e)
@@ -315,7 +320,29 @@ class LevelSchedule:
             return
         self._log('%s (not simulated)' % ss.describe_effect(e, []))
 
+    def _render_param(self, index, on, duration=-1.0, elapsed=0.0):
+        """RenderParam: switch entry `index` of the level's render-settings list (NN.mdf) on or off; with a
+        Duration >= 0 an 'on' lasts that long. The newest entry switched on wins (its curves / fog; an entry
+        without curves keeps the ones below it: flowtex.post_curves_for)."""
+        self.render = [i for i in self.render if i != index]
+        self.render_timed = [t for t in self.render_timed if t[0] != index]
+        if on:
+            self.render.append(index)
+            if duration >= 0:
+                self.render_timed.append([index, duration - elapsed])
+        self._log('render settings entry %d %s%s' % (index, 'on' if on else 'off',
+                                                      ' for %gs' % duration if on and duration >= 0 else ''))
+
+    def _tick_render(self, dt):
+        for t in self.render_timed:
+            t[1] -= dt
+        for t in [t for t in self.render_timed if t[1] <= 0]:
+            self.render_timed.remove(t)
+            self.render = [i for i in self.render if i != t[0]]
+            self._log('render settings entry %d off (effect ended)' % t[0])
+
     def _tick_effects(self, dt):
+        self._tick_render(dt)
         keep = []
         for a in self.active:
             a['timer'] += dt
@@ -478,6 +505,12 @@ class LevelSchedule:
                 cid = script_conditions.cinematic_id(e)
                 if cid is not None:
                     self.cinematics_ended.add(cid)
+                continue
+            if name == 'RenderParam' and 'index' in e:
+                if e.get('duration', -1) < 0:          # permanent switches: replay in firing order
+                    self._render_param(e['index'], e['on'])
+                elif running(e):
+                    self._render_param(e['index'], e['on'], e['duration'], timer)
                 continue
             if name == 'FluidGenerator':
                 g = self._target(e)
