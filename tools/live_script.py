@@ -11,6 +11,7 @@ level_schedule.LevelSchedule for DustView's Script tab (live game and compare mo
 
 Usage: python live_script.py          (prints the running actions once a second)
        python live_script.py script   (prints the whole script with rule states once)
+       python live_script.py tide     (prints the tide's state once a second)
 """
 import os, struct, sys, time
 
@@ -19,6 +20,9 @@ import live_generators
 
 DUSTMANAGER = 0x1017989C
 VTABLES = {0x10160EB8: 'TerraForming', 0x1015F468: 'Wave', 0x10160FD0: 'Tsunami', 0x1015F288: 'Tide'}
+# DustAi::SpecieFluid (the fluid manager, holds the tide): vtables at +0 and +4, written by its constructor
+# 0x100F97D0 (more at +0x14, +0x24, +0x28); slot 12 of the first is the save function 0x100FB520.
+FLUID_MANAGER_VTABLES = (0x10165240, 0x10165234)
 
 
 class Reader:
@@ -82,6 +86,35 @@ class Reader:
             dur, timer = struct.unpack_from('<2f', raw, 0x0C)
             out.append(dict(name=self._name(struct.unpack_from('<I', raw, 8)[0]), address=a, duration=dur, timer=timer))
         return out
+
+    # ------------------------------------------------------------------ the tide (fluid manager)
+    _fluid = ()
+
+    def find_fluid_manager(self):
+        """Look up the fluid manager objects (DustAi::SpecieFluid) by their vtables (~2 s memory scan; run it
+        off the UI thread, again after a level change). Two match: the class default (all tide fields 0)
+        and the level's own; tide() picks the one with a tide running."""
+        self._fluid = tuple(self.p.find(struct.pack('<2I', *(v + self.delta for v in FLUID_MANAGER_VTABLES))))
+        return self._fluid
+
+    def tide(self):
+        """The game's tide this moment, as level_schedule keeps it (h0 high level, amp, high / low / trans
+        durations, state 1 falling / 2 low / 3 rising / 4 high, timer = seconds in state 2 / 4, speed per
+        second) plus level = the current border sea level; None without a running tide. Fields from the
+        tide setup 0x100A7DD0 and per-frame state machine 0x100FC60C (findings/water-lava-sim.md "Tides")."""
+        want = struct.pack('<2I', *(v + self.delta for v in FLUID_MANAGER_VTABLES))
+        for a in self._fluid:
+            if self.p.read(a, 8) != want:          # freed / reused: find_fluid_manager() again on a level change
+                continue
+            raw = self.p.read(a + 0x4C4, 0x28)
+            if not raw or len(raw) < 0x28:
+                continue
+            amp, high, low, trans, speed, timer, h0, level = struct.unpack_from('<8f', raw, 0)
+            state = struct.unpack_from('<I', raw, 0x20)[0]
+            if 1 <= state <= 4 and trans > 0:
+                return dict(h0=h0, amp=amp, high=high, low=low, trans=trans, state=state, timer=timer,
+                            speed=speed, level=level, address=a)
+        return None
 
     # ------------------------------------------------------------------ the whole script (rule lists)
     def _name(self, a):
@@ -166,17 +199,20 @@ def level_for(script):
     return _LEVEL_IDS.get(tuple(r['id'] for r in script['rules'])) if script else None
 
 
-def apply_live(sch, script, running=(), others=(), border_level=None):
+def apply_live(sch, script, running=(), others=(), border_level=None, tide=None):
     """Lay the game's script state onto `sch` (a level_schedule.LevelSchedule of the same level file), for
     DustView's Script tab: level time, each list's clock / playing flag, each rule's state, the events of
     fired rules (at the level time they fired) and the running actions (TerraForming, waves, tsunamis, the
-    rest by name). Nothing is simulated: the schedule is only a container for the game's state.
+    rest by name), and the tide (Reader.tide(): state and timer from the game's fluid manager, for the
+    Script tab's tide graph). Nothing is simulated: the schedule is only a container for the game's state.
     Returns False if the live script does not match the level file (then nothing is trusted)."""
     import types, level_schedule as ls, sav_sources as ss
     sch.live = True
     sch.time = max(script['timer'], 0.0)
     if border_level is not None:
         sch.border_level = border_level
+    if tide is not None:
+        sch.border_level = tide['level']       # the fluid manager's own copy (the parameter follows it)
     lists, events, ok = [], [], [True]
 
     def pair(lst, live):
@@ -210,7 +246,8 @@ def apply_live(sch, script, running=(), others=(), border_level=None):
     sch.lists = lists
     events.sort(key=lambda ev: ev[0])
     sch.events = events
-    sch.terraforms, sch.waves, sch.active, sch.tide = [], [], [], None
+    sch.terraforms, sch.waves, sch.active = [], [], []
+    sch.tide = None if tide is None else {k: v for k, v in tide.items() if k not in ('level', 'address')}
     sch.others = []
     for d in running:
         n = d['name']
@@ -225,6 +262,8 @@ def apply_live(sch, script, running=(), others=(), border_level=None):
             sch.waves.append(dict(kind='tsunami', side=ls.SIDE.get(d['direction'], d['direction']),
                                   amp=d['amplitude'], t=d['timer'], dur=d['duration']))
         elif n == 'Tide':
+            if tide is not None:                   # shown as the tide row (with its graph) instead
+                continue
             sch.others.append(dict(name='Tide: -%g over %gs, low %gs, high %gs' % (
                 d['amplitude'], d['transition_duration'], d['low_duration'], d['high_duration']),
                 timer=d['timer'], duration=d['duration']))
@@ -238,6 +277,12 @@ def main():
     import memscan
     sys.stdout.reconfigure(encoding='utf-8')
     r = Reader(memscan.Proc())
+    if sys.argv[1:] == ['tide']:                   # the fluid manager's tide fields
+        r.find_fluid_manager()
+        while True:
+            t = r.tide()
+            print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in t.items()} if t else 'no tide running', flush=True)
+            time.sleep(1)
     if sys.argv[1:] == ['script']:                 # the whole script once, as a tree
         s = r.script()
         print('level file:', level_for(s), '| level time %.2f' % s['timer'])

@@ -693,7 +693,7 @@ class LiveGame(Source):
     def script_schedule(self, border_level=None):
         """The level script as the game runs it, for the Script tab: a LevelSchedule of the matching level
         file with the game's level time, rule-list clocks, rule states and running actions laid on
-        (live_script.apply_live; read on the calling thread, ~2 ms). None while the level file is being
+        (live_script.apply_live; read on the calling thread, ~2 ms), and the tide's state for the tide graph. None while the level file is being
         found (background thread, first time ~3 s) or if there is none; script_note says why."""
         r = getattr(self, 'script_reader', None)
         if r is None:
@@ -722,8 +722,12 @@ class LiveGame(Source):
             running, others = r.running(), r.others()
         except Exception:
             running, others = [], []
+        try:
+            tide = r.tide()
+        except Exception:
+            tide = None
         import live_script
-        if not live_script.apply_live(sch, s, running, others, border_level):
+        if not live_script.apply_live(sch, s, running, others, border_level, tide):
             self.script_note = 'the running script differs from %s: rule states may be wrong' % sch.label
         else:
             self.script_note = ''
@@ -738,6 +742,10 @@ class LiveGame(Source):
                 sch.label = name
         except Exception:
             sch = None
+        try:                                       # the level's fluid manager (tide), new object per level
+            self.script_reader.find_fluid_manager()
+        except Exception:
+            pass
         self._live_sch = (ids, sch)
         self._sch_loading = False
 
