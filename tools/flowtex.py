@@ -285,7 +285,13 @@ RAMP_V_HARD, RAMP_V_SOFT = 0.375, 0.625  # af4_TerrainRampUV c59 .z / .y as logg
 RAMP_U = 0.5               # ramp U = GroundParams.w (logged 0.75-1.0) - |view depth| x 0.0035: camera-dependent, chosen
 BUMP = 0.6                 # strength of the textures' normal perturbation against the cell slope (chosen)
 SHOW_VEGETATION = True     # natural view: plants from grid component 6 (textured view: the game's grass layer; plain view: ganja.colours)
-GROUND_GAIN = 1.35         # brightness (the game's light intensities are not modelled)
+# Ground lighting as shader 96 (logged 2026-12-11, Story 2 and Story 10, the same values): light = c63.x + c63.y x
+# cloud/shadow x (N . sun x sun intensity + detail - 0.5), colour x light + cubemap(N) x c56 x texture normal z.
+# c63 = (0.125, 1.0); sun intensity = VS c33.w (f4_sunDir.w) 1.35; cloud term = WATER_CLOUD (the same cloud
+# texture and c65 as the water); shadows, the detail map and the AO term (g_SamplerCommonParams) are left out.
+GROUND_AMBIENT = 0.125         # c63.x
+SUN_INTENSITY = 1.35           # VS c33.w
+GROUND_SKY = (6.7, 8.1, 10.0)  # cubemap face +z mean (26.4, 31.4, 35.8) x c56 (0.255, 0.259, 0.278), 0..255
 LAVA_V = 0.125             # af4_TerrainRampUV .w (logged): the ramp's lava row; V above it is orange -> red
 LAVA_SCROLL = 1 + 0.92 * (0.0032 / (0.5 * 0.00293) - 1)   # lava's flow-texture speed vs water's (2.09): see _cell_fields
 LAVA_FADE = 0.3            # s: lava mask eases towards its new value (game fades cells in / out; time constant chosen)
@@ -468,10 +474,10 @@ def _shade_textured(gxa, gya, sfa, oa, aa, wet, gy0, gx0, k, soft_t, hard_t, tpc
             px = -_lerp_at(gxa, cy0, cx0, cy1, cx1, fy, fx) + (nx * two - one) * bump
             py = -_lerp_at(gya, cy0, cx0, cy1, cx1, fy, fx) + (ny * two - one) * bump
             sh = (px * L0 + py * L1 + L2) / np.sqrt(px * px + py * py + one)
-            g = (min(max(sh, np.float32(0)), one) * np.float32(0.75) + np.float32(0.25)) * gain
-            c0 *= g
-            c1 *= g
-            c2 *= g
+            g = np.float32(GROUND_AMBIENT) + max(sh, np.float32(0)) * gain   # gain = sun intensity x (1 - cloud term)
+            c0 = c0 * g + np.float32(GROUND_SKY[0])
+            c1 = c1 * g + np.float32(GROUND_SKY[1])
+            c2 = c2 * g + np.float32(GROUND_SKY[2])
             a = _lerp_at(aa, cy0, cx0, cy1, cx1, fy, fx)
             w = _lerp_at(wet, cy0, cx0, cy1, cx1, fy, fx) if water_tex else np.float32(0)
             rip = np.float32(0)
@@ -969,7 +975,7 @@ class FlowLayer:
         out = np.empty((size, size, 3), np.uint8)
         _shade_textured(gxa, gya, sfa, oa, aa, wet, np.float32(gy0), np.float32(gx0), np.float32(k),
                         soft_m[level], hard_m[level], np.float32(tpc0 / 2 ** level), ramp,
-                        np.float32(RAMP_V_HARD), np.float32(RAMP_V_SOFT), np.float32(BUMP), np.float32(GROUND_GAIN),
+                        np.float32(RAMP_V_HARD), np.float32(RAMP_V_SOFT), np.float32(BUMP), np.float32(SUN_INTENSITY * max(1.0 - WATER_CLOUD, 0.0)),
                         np.asarray(light, np.float32), bool(water_tex), self.D, strength, foamk, self._frame(t),
                         self.foam, self.wt, np.float32(self.kr), np.float32(self.kf),
                         lmask, ltemp, lava_m[llev], np.float32(kl0 / 2 ** llev), cw,
