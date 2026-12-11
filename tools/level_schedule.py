@@ -43,26 +43,42 @@ SIDE = {2: 0, 4: 1, 6: 2, 8: 3}                          # effect Direction -> w
 _WAVE_TABLE = None
 
 
-def wave_table():
-    """The 32 x 512 wave table (wave_A.tga in Wor_BD00993D.lin.bf; the only wave template, TemplateID 0):
-    value = grey / 255, rows = animation frames in the TGA's stored order (it is stored bottom-up, so frame 0
-    is the image's bottom row). Checked against the running game on Story 1 (2026-11-27, compare mode
-    with the game's running waves): stored order gives edge-water differences of median 0.58 / max 1.05,
-    the image's top row first (used until then) median 9.1."""
-    global _WAVE_TABLE
-    if _WAVE_TABLE is None:
+_TABLES = {}
+
+
+def _table(name):
+    """A 32 x 512 edge-profile table from Wor_BD00993D.lin.bf (cached in data/waves/): value = grey / 255,
+    rows = animation frames in the TGA's stored order (stored bottom-up, so frame 0 is the image's bottom row)."""
+    if name not in _TABLES:
         import numpy as np
-        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data', 'waves', 'wave_A.tga')
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data', 'waves', name)
         if not os.path.exists(p):
             import bf
             arc = os.path.join(ss.INSTALL, 'BinPC', 'Wor_BD00993D.lin.bf')
-            e = [x for x in bf.read_index(arc) if x['name'] == 'wave_A.tga'][0]
+            e = [x for x in bf.read_index(arc) if x['name'] == name][0]
             os.makedirs(os.path.dirname(p), exist_ok=True)
             open(p, 'wb').write(open(arc, 'rb').read()[e['offset']:e['offset'] + e['size']])
         b = open(p, 'rb').read()
         px = np.frombuffer(b[18:18 + 512 * 32 * 4], np.uint8).reshape(32, 512, 4)[:, :, 2]
-        _WAVE_TABLE = px.astype(np.float32) / np.float32(255)
-    return _WAVE_TABLE
+        _TABLES[name] = px.astype(np.float32) / np.float32(255)
+    return _TABLES[name]
+
+
+def wave_table():
+    """Table of the Wave effect (wave_A.tga, TemplateID 0). Checked against the running game on Story 1
+    (2026-11-27, compare mode with the game's running waves): stored order gives edge-water differences of
+    median 0.58 / max 1.05, the image's top row first (used until then) median 9.1."""
+    return _table('wave_A.tga')
+
+
+def tsunami_table():
+    """Table of the Tsunami effect: tsutsu.tga, not wave_A (the tsunami object looks its texture up in its own
+    template list, dustai 0x1010C690 +0x438). Its frames ramp from 0.17 to 0.70 (frame 7) and fade to 0.01, so
+    a tsunami builds up over ~9 s and dies away by its end. Checked live 2026-12-11 on Map 3 (column 476,
+    amplitude 75, 40 s, every tick logged with tools/live_tsunami.py): the game's edge line minus sea level and
+    waves matches amplitude x this table (same indexing as waves: frame = t / duration x 32, column j + 33) to a
+    median 0.21 units per tick; wave_A was off by a median 17.8."""
+    return _table('tsutsu.tga')
 
 
 def add_wave_profile(profiles, side, amp, t, dur, tab=None):
@@ -243,7 +259,14 @@ class LevelSchedule:
             self._log(ss.describe_effect(e, []))
             return
         if name in ('Tsunami', 'RandomTsunami') and e.get('direction') in SIDE:
-            self.waves.append(dict(kind='tsunami', side=SIDE[e['direction']], amp=e['amplitude'], dur=e['duration'], t=0.0))
+            # the game has ONE tsunami object (wave manager +8, dustai 0x101110A0 / 0x10111110): a new Tsunami
+            # restarts it with its own settings, and the End of any Tsunami action stops it (0x100A8800), so a
+            # replaced tsunami's end also cuts the new one short
+            old = [w for w in self.waves if w['kind'] == 'tsunami']
+            stop = min([w.get('stop', w['dur']) - w['t'] for w in old] + [e['duration']])
+            self.waves = [w for w in self.waves if w['kind'] != 'tsunami']
+            self.waves.append(dict(kind='tsunami', side=SIDE[e['direction']], amp=e['amplitude'], dur=e['duration'],
+                                   t=0.0, stop=stop))
             self._log(ss.describe_effect(e, []))
             return
         if name == 'TerraForming':
@@ -504,7 +527,7 @@ class LevelSchedule:
         self.profiles = {}
         if not self.waves:
             return
-        tab = wave_table()
+        tab, ttab = wave_table(), tsunami_table()
         keep = []
         for w in self.waves:
             if w['kind'] == 'wave':
@@ -515,10 +538,10 @@ class LevelSchedule:
                     if not w['cycle']:
                         continue
                     w['t'] -= w['cycle'] * w['dur']
-            elif w['t'] >= w['dur']:
+            elif w['t'] >= min(w['dur'], w.get('stop', w['dur'])):
                 self._log('tsunami on edge %d ended' % w['side'])
                 continue
-            add_wave_profile(self.profiles, w['side'], w['amp'], w['t'], w['dur'], tab)
+            add_wave_profile(self.profiles, w['side'], w['amp'], w['t'], w['dur'], tab if w['kind'] == 'wave' else ttab)
             w['t'] += dt
             keep.append(w)
         self.waves = keep
