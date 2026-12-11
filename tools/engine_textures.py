@@ -86,7 +86,7 @@ def _signed(v, lim=1.0):
 try:
     import numba
 
-    @numba.njit(parallel=True, fastmath=True, cache=True)
+    @numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
     def _hue_nb(vx, vy, scale, out):
         n, m = vx.shape
         for r in numba.prange(n):

@@ -68,7 +68,7 @@ def load_textures():
     return np.ascontiguousarray(frames, np.float32), np.ascontiguousarray(foam, np.float32), src
 
 
-@numba.njit(parallel=True, fastmath=True, cache=True)
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
 def _cell_fields(depth, flux, lava, min_depth, border, vx, vy, strength, foamk):
     """Unblurred per-cell velocity (normalised, faded), ripple strength and foam factor (faded)."""
     n = depth.shape[0]
@@ -120,7 +120,7 @@ def _bilinear2(D, k, y, x):
     return a0 + (b0 - a0) * fy, a1 + (b1 - a1) * fy
 
 
-@numba.njit(parallel=True, fastmath=True, cache=True)
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
 def _advect(Dold, vx, vy, step, reset, Dnew):
     """fxcache 107 on offsets D = uv - cell: look upstream by v x step (cells), take the old offset there
     (bilinear) and add the step; a layer with reset set starts again from 0; |v| < 0.01 does not move."""
@@ -144,7 +144,7 @@ def _advect(Dold, vx, vy, step, reset, Dnew):
                 Dnew[k, r, c, 1] = oy + dy
 
 
-@numba.njit(parallel=True, fastmath=True, cache=True)
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
 def _shade_uv(base, depth, lava, min_depth, s, D, strength, foamk, frame, foam, wt, kr, kf, out):
     """Every pixel: water pixels sample the ripple frame and the foam texture at (pixel + offset of each
     layer) x tiling, blend the two layers with wt; foam = saturate(foam texture x foam factor)."""
@@ -229,7 +229,7 @@ def _wrap2(t, u, v):
     return a0 + (b0 - a0) * fy
 
 
-@numba.njit(parallel=True, fastmath=True, cache=True)
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
 def _shade_window(b0, b1, b2, wet, gy0, gx0, k, D, strength, foamk, frame, foam, wt, kr, kf, out):
     """Like _shade_uv for a window of the grid: output pixel (i, j) shows grid point
     (gy0 + (i + 0.5) / k, gx0 + (j + 0.5) / k). Terrain / water colour (b0-b2), the water fraction, ripple
@@ -366,7 +366,7 @@ def _lerp_at3(a, ch, y0, x0, y1, x1, fy, fx):
     return t0 + (t1 - t0) * fy
 
 
-@numba.njit(parallel=True, fastmath=True, cache=True)
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
 def _shade_textured(gxa, gya, sfa, oa, aa, wet, gy0, gx0, k, soft_t, hard_t, tpc, ramp, vh, vs, bump, gain, light,
                     water_tex, D, strength, foamk, frame, foam, wt, kr, kf, lmask, ltemp, lava_t, kl, cw,
                     grass_t, gco, use_grass, out):

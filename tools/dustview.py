@@ -2081,6 +2081,115 @@ def draw_text(img, xy, text, colour):
 
 
 # ---------------------------------------------------------------- window
+def _numba_threads(env, default):
+    """Cap numba's worker threads for the calling thread (numba.set_num_threads is per thread). With the OpenMP
+    layer every thread that calls a parallel kernel gets its own team, so the model, drawing and reading threads
+    together ran ~48 workers on 16 cores; docs/dustview-performance.md."""
+    try:
+        import numba
+        numba.set_num_threads(max(1, min(int(os.environ.get(env, default)), numba.config.NUMBA_NUM_THREADS)))
+    except Exception:
+        pass
+
+
+class FrameProfiler:
+    """--profile LOG: time per stage of each frame of App.tick (main thread), how late a 5 ms probe timer on
+    the main thread fires (= how long a click / key waits at most), and the real delay of mouse events
+    (OS message time vs now). Writes a summary line per stage every few seconds. --profile-pan pans and zooms
+    the view a little every frame, as a drag would, so the zoomed path is timed too."""
+
+    def __init__(self, root, path, every=5.0, pan=False):
+        self.root, self.f, self.every, self.pan = root, open(path, 'w', encoding='utf-8'), every, pan
+        self.stages, self.ticks, self.late, self.input_lag = {}, [], [], []
+        self.t0 = self.last_report = time.perf_counter()
+        self.t, self.renders = {}, []
+        self.probe_due = None
+        self.f.write('DustView frame profile (ms; mean / 95th percentile / max over each window)\n')
+        self.f.flush()
+        self._probe()
+
+    def _probe(self):
+        now = time.perf_counter()
+        if self.probe_due is not None:
+            self.late.append((now - self.probe_due) * 1000)
+        self.probe_due = now + 0.005
+        self.root.after(5, self._probe)
+
+    def event(self, e):
+        try:
+            import ctypes
+            lag = (ctypes.windll.kernel32.GetTickCount() - e.time) & 0xFFFFFFFF
+            if lag < 5000:
+                self.input_lag.append(float(lag))
+        except Exception:
+            pass
+
+    # stage clocks per thread: the Tk thread (App.tick) and the drawing thread (App._render_loop)
+    def start(self):
+        now = time.perf_counter()
+        self.t[threading.get_ident()] = (now, now)
+
+    def mark(self, stage):
+        k = threading.get_ident()
+        if k not in self.t:
+            return
+        now = time.perf_counter()
+        self.stages.setdefault(stage, []).append((now - self.t[k][1]) * 1000)
+        self.t[k] = (self.t[k][0], now)
+
+    def end_render(self):
+        t0 = self.t.pop(threading.get_ident(), (None,))[0]
+        if t0 is not None:
+            self.renders.append((time.perf_counter() - t0) * 1000)
+
+    def end(self, app):
+        now = time.perf_counter()
+        t0 = self.t.pop(threading.get_ident(), (None,))[0]
+        if t0 is not None:
+            self.ticks.append((now - t0) * 1000)
+        if self.pan and app.frame is not None:              # a steady drag: pan in a circle, zoomed 3x
+            import math
+            if app.zoom != 3.0:
+                app.set_zoom(3.0)
+            a = now - self.t0
+            v = N / app.zoom
+            app.view_x0, app.view_y0 = (N - v) / 2 * (1 + 0.8 * math.cos(a)), (N - v) / 2 * (1 + 0.8 * math.sin(a))
+            app._clamp_view()
+            app.dirty = True
+        if now - self.last_report >= self.every:
+            self.report(app, now - self.last_report)
+            self.last_report = now
+
+    @staticmethod
+    def _stat(xs):
+        if not xs:
+            return '      -'
+        a = np.sort(np.array(xs))
+        return '%6.1f /%6.1f /%6.1f' % (a.mean(), a[int(0.95 * (len(a) - 1))], a[-1])
+
+    def report(self, app, span):
+        tps = getattr(app.src, 'ticks_per_second', None)
+        try:
+            tps = tps() if callable(tps) else tps
+        except Exception:
+            tps = None
+        w = self.f.write
+        w('\n--- t=%.0f s | %.1f frames/s on screen | model %s ticks/s | view %s, zoom %g, scale %d\n' % (
+            time.perf_counter() - self.t0, len(app.fps) / max(app.fps[-1] - app.fps[0], 1e-6) if len(app.fps) > 1 else 0,
+            '%.1f' % tps if tps is not None else '?', app.view, app.zoom, app.scale))
+        n = max(len(self.ticks), 1)
+        for k, xs in sorted(self.stages.items(), key=lambda kv: kv[0].startswith('draw:')):   # Tk thread first
+            w('  %-20s %s  (%d times)\n' % (k, self._stat(xs), len(xs)))
+        w('  %-20s %s  (%d ticks)\n' % ('whole tick (Tk)', self._stat(self.ticks), n))
+        w('  %-20s %s  (%d frames, drawing thread)\n' % ('whole drawing', self._stat(self.renders), len(self.renders)))
+        w('  %-20s %.0f %%\n' % ('Tk thread busy', 100 * sum(self.ticks) / 1000 / span))
+        w('  %-20s %.0f %%\n' % ('drawing thread busy', 100 * sum(self.renders) / 1000 / span))
+        w('  %-20s %s\n' % ('probe timer late', self._stat(self.late)))
+        w('  %-20s %s\n' % ('mouse event delay', self._stat(self.input_lag)))
+        self.f.flush()
+        self.stages, self.ticks, self.late, self.input_lag, self.renders = {}, [], [], [], []
+
+
 class App:
     INFO_LINES = {1: 12, 2: 7}                   # info text height per zoom (lines wrap at the map's width)
 
@@ -2112,7 +2221,10 @@ class App:
         self.painting, self.paint_time = None, None      # +1 add / -1 remove while a mouse button is held
         self.show_events, self.events = True, []        # (time, row, col, cells, total)
         self.acc, self.acc_time, self.acc_tick = {}, time.time(), None   # view 7 accumulators
-        self.frame = None
+        self.frame = None                                # newest Frame; set by the drawing thread (App._render_loop)
+        import collections
+        self._frame_lock = threading.Lock()              # App.src + App.frame change together
+        self._fresh = collections.deque()                # new frames for tick()'s bookkeeping (terrain events)
         self.dirty = True
         self.mouse = None
         self.fps = []
@@ -2144,6 +2256,12 @@ class App:
         self.canvas.bind('<ButtonRelease-2>', self.on_middle_release)
         root.bind('<MouseWheel>', self.on_wheel)        # Windows sends the wheel to the focused widget
         self._make_index()
+        self.prof = None                                 # FrameProfiler with --profile
+        self._render_req, self._rendered = threading.Event(), None   # drawing thread: request, finished image
+        threading.Thread(target=self._render_loop, daemon=True).start()
+        self._reader_thread = os.environ.get('DUSTVIEW_READER', 'thread') == 'thread'   # 'tk': read in tick() (for comparison)
+        if self._reader_thread:
+            threading.Thread(target=self._read_loop, daemon=True).start()
         self.tick()
 
     # orientation: display = flipud?(rot90(grid, k)); index maps translate display pixels to cells
@@ -2676,8 +2794,11 @@ class App:
             if self.live is not None and self.live is not new:
                 self.live.stop()
             self.live = new
-        self.src = new
-        self.frame, self.events, self.acc, self.acc_tick = None, [], {}, None
+        with self._frame_lock:                   # the drawing thread must not set a frame of the old source now
+            self.src = new
+            self.frame = None
+            self._fresh.clear()
+        self.events, self.acc, self.acc_tick = [], {}, None
         self.pending_takeover = None
         if self.view == 'model vs game' and not isinstance(new, CompareSource):
             # the differences view needs compare mode: without it render_compare falls back to the plain natural
@@ -2778,6 +2899,8 @@ class App:
         self.dirty = True
 
     def on_move(self, e):
+        if self.prof is not None:
+            self.prof.event(e)
         self.set_mouse(self.cell_at(e.x, e.y))
         if self.tool == 'slice' and self.slice_drag:
             self.set_slice_point(self.slice_drag, self.mouse)
@@ -2914,8 +3037,61 @@ class App:
         ImageDraw.Draw(img).point(edge, fill=(255, 220, 40))
         return img
 
-    def draw(self):
+    def _read_once(self):
+        """Ask the source for a new frame (Source.read); if there is one, make it App.frame and ask the drawing
+        thread for a redraw."""
+        src = self.src
+        t0 = time.perf_counter()
+        try:
+            fr = src.read()
+        except Exception as e:
+            fr = None
+            self.say('read failed: %s' % e)
+        if fr is not None:
+            with self._frame_lock:
+                if src is self.src:              # not replaced meanwhile (App.set_source)
+                    self.frame = fr
+                    self._fresh.append(fr)
+                    self._render_req.set()
+            if self.prof is not None:
+                self.prof.stages.setdefault('read frame', []).append((time.perf_counter() - t0) * 1000)
+
+    def _read_loop(self):
+        """Frame-reading thread (DUSTVIEW_READER=thread): App._read_once every 3 ms."""
+        _numba_threads('DUSTVIEW_READ_THREADS', 4)
+        while True:
+            self._read_once()
+            time.sleep(0.003)
+
+    def _render_loop(self):
+        """Background drawing thread: builds the map image whenever tick() asks (App._render_req) and leaves it
+        in App._rendered for the Tk thread to show. Requests made while a frame is being drawn merge into one,
+        so it always draws the newest state. The heavy parts are numba kernels that release the GIL
+        (nogil=True) and PIL calls, so the Tk thread stays free for input meanwhile."""
+        import traceback
+        _numba_threads('DUSTVIEW_DRAW_THREADS', 12)
+        while True:
+            self._render_req.wait()
+            self._render_req.clear()
+            if self.frame is None:
+                continue
+            if self.prof is not None:
+                self.prof.start()
+            try:
+                img = self.render_image()
+            except Exception as e:               # e.g. scale / view changed mid-frame: the next request redraws
+                self.say('draw failed: %s' % e)
+                traceback.print_exc()
+                self.dirty = True
+                continue
+            if self.prof is not None:
+                self.prof.end_render()
+            self._rendered = img
+
+    def render_image(self):
+        """The map image for the current frame and view (PIL RGB, canvas size); runs in the drawing thread."""
         fr = self.view_frame(self.frame)
+        self.mark('draw: layers')
         self._update_terrain_level()
         flow_tex = self.view == 'engine texture' and self.texture in FLOW_TEXTURES
         if (self.view == 'natural' or flow_tex) and (self.flow is None or self.flow.s != self.scale):
@@ -2934,6 +3110,7 @@ class App:
         else:
             rgb = (render_unexplained(fr, self.acc) if self.view == 'unexplained changes' else
                    render_compare(fr) if self.view == 'model vs game' else render(fr, self.view))
+        self.mark('draw: render')
         size, v = N * self.scale, N / self.zoom          # canvas pixels; visible cells across
         x0, y0 = self.view_x0, self.view_y0
         if self.view == 'natural' and self.ground_tex:
@@ -2956,8 +3133,10 @@ class App:
             if self.scale != 1 or self.zoom != 1:
                 smooth = self.smooth and self.zoom != 1
                 img = img.resize((size, size), Image.BILINEAR if smooth else Image.NEAREST, box=(x0, y0, x0 + v, y0 + v))
+        self.mark('draw: shade/scale')
         if self.show_limit:
             img = self.draw_cursor_limit(img)
+        self.mark('draw: cursor limit')
         k = self.px_per_cell()
         sources = self.current_sources()
         off = list(getattr(self.src, 'off_sources', ())) if self.is_model() else []
@@ -3095,6 +3274,11 @@ class App:
                     sy, sx = self.cell_to_disp[int(s['row']), int(s['col'])]
                     scx, scy, sr = *self.to_px(sy, sx), max(3, (s['radius'] + 1.5) * k) + 3
                     dr.ellipse([scx - sr, scy - sr, scx + sr, scy + sr], outline=(255, 255, 255), width=1)
+        self.mark('draw: overlays')
+        return img
+
+    def show(self, img):
+        """Put a drawn image on screen (Tk thread)."""
         self.last_image = img
         ph = getattr(self, 'photo', None)
         if ph is not None and (ph.width(), ph.height()) == img.size:
@@ -3190,8 +3374,14 @@ class App:
 
     FRAME = 1 / 30                               # target redraw interval (the model ticks 31 times a second)
 
+    def mark(self, stage):
+        if self.prof is not None:
+            self.prof.mark(stage)
+
     def tick(self):
         t_start = time.perf_counter()
+        if self.prof is not None:
+            self.prof.start()
         res, self.loaded = self.loaded, None
         if res is not None:                      # a background load finished
             label, self.loading = self.loading, None
@@ -3203,18 +3393,17 @@ class App:
         if getattr(self, 'pending_takeover', None):
             self.try_takeover()
         self.paint()
+        self.mark('load/paint')
         src = self.src
         if isinstance(src, ModelSource) and not src.totems and src.label.startswith('from live') \
                 and self.live is not None and getattr(self.live, 'totems', None):
             src.adopt_totems(self.live.totems)
             self.dirty = True
-        try:
-            fr = self.src.read()
-        except Exception as e:
-            fr = None
-            self.say('read failed: %s' % e)
-        if fr is not None:
-            self.frame, self.dirty = fr, True
+        if not self._reader_thread:
+            self._read_once()
+            self.mark('read frame (Tk)')
+        while self._fresh:                       # new frames: terrain-change markers
+            fr = self._fresh.popleft()
             now = time.time()
             self.events = [e for e in self.events if now - e[0] < 8] + [(now,) + e for e in fr.terrain_events]
         ex = getattr(self.src, 'explained', None)
@@ -3243,14 +3432,27 @@ class App:
             self.dirty = True
         if self.highlight is not None:           # the Script tab's ring: redraw until it expires
             self.dirty = True
-        if self.frame is not None and self.dirty:
-            self.draw()
-            self.dirty = False
+        self.mark('bookkeeping')
+        img, self._rendered = self._rendered, None
+        if img is not None:                      # the drawing thread finished a frame
+            self.show(img)
             now = time.time()
             self.fps = [t for t in self.fps if now - t < 2] + [now]
+            self.mark('Tk paste')
+        if self.frame is not None and self.dirty:
+            self.dirty = False
+            self._render_req.set()               # drawn in App._render_loop
         self.update_slice()
-        self.panel.sync()
-        self.update_info()
+        self.mark('slice')
+        now = time.perf_counter()
+        if now - getattr(self, '_text_time', 0.0) >= 0.1:   # panel + info text ~10 times a second (3-4 ms of Tk time)
+            self._text_time = now
+            self.panel.sync()
+            self.mark('panel sync')
+            self.update_info()
+            self.mark('info text')
+        if self.prof is not None:
+            self.prof.end(self)
         spent = time.perf_counter() - t_start      # next frame FRAME after this one started
         self.root.after(max(1, int(1000 * (self.FRAME - spent))), self.tick)
 
@@ -3265,6 +3467,9 @@ def main():
     ap.add_argument('--villages', metavar='T:N,...', help='with --model: villages built over time for the level script, e.g. "0:0,200:1,900:3"')
     ap.add_argument('--progress', default='none', metavar='none|auto|PATH',
                     help="with --model: which totems have villages / repel songs: none (default, the level as shipped), from the player's save of this level (auto), or a given save")
+    ap.add_argument('--profile', metavar='LOG', help='write per-stage frame timings to LOG every 5 s (FrameProfiler)')
+    ap.add_argument('--profile-pan', action='store_true', help='with --profile: keep panning a 3x zoomed view, as a drag would')
+    ap.add_argument('--quit-after', type=float, metavar='S', help='close the window after S seconds (for timing runs)')
     a = ap.parse_args()
     root = tk.Tk()
     import level_schedule
@@ -3276,7 +3481,11 @@ def main():
             src = LiveGame()
         except SystemExit as e:                  # no game / no level: start empty, load from the panel
             src = NoSource(str(e))
-    App(root, src, a.scale, a.flip, a.rotate)
+    app = App(root, src, a.scale, a.flip, a.rotate)
+    if a.profile:
+        app.prof = FrameProfiler(root, a.profile, pan=a.profile_pan)
+    if a.quit_after:
+        root.after(int(a.quit_after * 1000), root.destroy)
     root.mainloop()
 
 
