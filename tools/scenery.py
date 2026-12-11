@@ -3,20 +3,21 @@ drawn from above and hidden wherever the simulated floor or fluid is higher.
 
 Read straight from the game files (BinPC), nothing precomputed:
   placed .obj in the level's NN.wor -> .vii -> mesh (.lod -> .geo; geo.py)
-                                    -> material .mat -> .mta -> its colour texture (*_D.tex ->
-                                       <name>.PC.tdt by name, decoded with tdt.py)
-Materials without a colour texture (the islands' DunesChara: only normal + AO maps; it seems to take
-its colour from the terrain shader) are coloured like the grid's rock: RampeGround_D at the rock row
-(flowtex.RAMP_V_HARD) shifted by HardGround_2_D's alpha, as terrain shader 96 does.
+                                    -> material .mat -> .mta -> its colour texture (slot 1 of the
+                                       Dust_Character shader -> <name>.PC.tdt by name, tdt.py)
+The islands' colour texture is dunes_AO (in the colour slot despite its name): a baked picture of the
+whole island, put on by the mesh's own UVs.
 
 Built once per level (`Scenery.build`), in grid orientation, R pixels per cell:
   z    (N*R, N*R) float32  highest mesh point over each pixel (world z), -inf where no mesh
-  rgb  (N*R, N*R, 3) uint8 its colour: the texture projected straight down by world x / y (the
-       mesh's own UVs are not decoded, geo.py), times the lighting from DustView's light with the mesh's
-       own vertex normals (after the positions in the .geo), interpolated across each triangle and taken
-       in cell units as dustview.shade does for the grid, so both get the same relief
-Surfaces are geo.topdown_surface of the vertices that do not face down (Delaunay in x / y; the game's
-own triangles are not decoded), so outlines are approximate.
+  rgb  (N*R, N*R, 3) uint8 its colour: the texture at the mesh's own UVs (geo.read_mesh: the game's
+       faces, render vertices paired with them; projected straight down by world x / y where a mesh's
+       UVs could not be paired), times the lighting from DustView's light with the mesh's own vertex
+       normals, interpolated across each triangle and taken in cell units as dustview.shade does for the
+       grid. The game's mesh shader (Dust_Character, fxcache 362 and variants: colour = DiffuseAndMask x
+       (0.2 + 0.8 x sat(N . sun)) x sun colour + env cubemap(N) x ambient x ClassicMask.b x classicConst.z;
+       N bent by the normal map) mixes in no terrain or sand texture; DustView keeps the 0.2 / 0.8 split and
+       leaves out the normal map, sun colour and env term (run-time constants)
 
 Per frame (`composite`, numba, only over the meshes' screen rectangle): a mesh pixel shows where its
 height is above floor = ground (incl. sand) + lava; water above it (water surface - mesh height) blends
@@ -73,8 +74,9 @@ def texture(name):
 
 
 def colour_texture_name(obj_bytes):
-    """Stem of the object's colour texture (e.g. 'falaise_D'), or None: .vii -> second ref (.mat) -> .mta ->
-    the first *_D.tex it names."""
+    """Stem of the object's colour texture, or None: .vii -> second ref (.mat) -> .mta (shader
+    Dust_Character) -> its texture slot 1 (slot 0 is the normal map; slots 1 and 2 name the same texture:
+    falaise_D on the cliffs, dunes_AO on the islands, which is a baked picture of the whole island)."""
     vii_key = struct.unpack_from('<I', obj_bytes, len(obj_bytes) - 12)[0]
     n, d = geo.entry_by_key(vii_key)
     if not n or not n.endswith('.vii'):
@@ -88,28 +90,18 @@ def colour_texture_name(obj_bytes):
             n, d = geo.entry_by_key(tk)
             if not n or not n.endswith('.mta'):
                 continue
-            for xk in geo.refs(d):
-                tn = geo.entry_by_key(xk)[0] or ''
-                if re.search(r'_D\.tex$', tn, re.I):
-                    return tn[:-4]
+            tex = [geo.entry_by_key(xk)[0] or '' for xk in geo.refs(d)]
+            tex = [t for t in tex if t.lower().endswith('.tex')]
+            if tex:
+                return (tex[1] if len(tex) > 1 else tex[0])[:-4]
     return None
 
 
-def geo_normals(key, count):
-    """The .geo's float32 unit normals (count, 3), stored right after the positions (geo.py), or None."""
-    name, d = geo.entry_by_key(key)
-    off = 0x7E + count * 12
-    if not d or off + count * 12 > len(d):
-        return None
-    v = np.frombuffer(d, '<f4', count * 3, off).reshape(-1, 3).astype(np.float64)
-    ln = np.linalg.norm(v, axis=1)
-    return v if np.isfinite(v).all() and np.abs(ln - 1).max() < 0.05 else None
-
-
 def placed_meshes(level):
-    """[(object, mesh name, texture stem or None, world vertices (n, 3), triangles (m, 3), unit normals (n, 3))]
-    of the scenery
-    in story level `level` (int or '05bis'-style string)."""
+    """[dict(obj, mesh, tex, w (n, 3) world vertices, tris (m, 3), nrm (n, 3) world unit normals,
+    uv (m, 3, 2) per corner or None)] of the scenery in story level `level` (int or '05bis'-style string).
+    Triangles are the game's own faces (geo.read_mesh); a mesh whose face list is not found falls back to
+    geo.topdown_surface of its upward-facing vertices, without UVs."""
     key = '%02d' % level if isinstance(level, int) else level
     path = wor_objects.level_archives()[key]
     out = []
@@ -128,23 +120,23 @@ def placed_meshes(level):
             col, row = 256 + w[:, 0] / CELL, 256 + w[:, 1] / CELL
             if col.max() < 0 or col.min() > N or row.max() < 0 or row.min() > N:
                 continue                                    # wholly outside the grid: never visible here
-            nl = geo_normals(k, len(w))
-            if nl is not None:
-                n = nl @ np.linalg.inv(m).T                 # normals take the inverse transpose
-                n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
-                keep = n[:, 2] > -0.2                       # bottoms face down: never seen from above
-                if keep.sum() >= 3:
-                    w, n = w[keep], n[keep]
+            full = geo.read_mesh(k)
+            if full is not None:
+                n = full['nrm'] @ np.linalg.inv(m).T        # normals take the inverse transpose
+                tris, uv = full['faces'], full['uv']
             else:
                 n = np.tile([0.0, 0.0, 1.0], (len(w), 1))
-            out.append((e['name'][:-4], g[0], colour_texture_name(d), w, geo.topdown_surface(w), n))
+                tris, uv = geo.topdown_surface(w), None
+            n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+            out.append(dict(obj=e['name'][:-4], mesh=g[0], tex=colour_texture_name(d), w=w, tris=tris,
+                            nrm=n, uv=uv))
     return out
 
 
 @numba.njit(cache=True)
-def _raster(px, py, pz, nrm, tris, mid, zbuf, ids, nbuf):
-    """Z-buffer (keep the highest) of triangles in raster pixel coordinates; ids = mesh number, nbuf = the
-    vertex normals interpolated across the triangle."""
+def _raster(px, py, pz, nrm, tris, uvc, mid, zbuf, ids, nbuf, uvbuf):
+    """Z-buffer (keep the highest) of triangles in raster pixel coordinates; ids = mesh number; nbuf / uvbuf =
+    vertex normals / corner UVs (uvc (m, 3, 2), NaN where unknown) interpolated across the triangle."""
     H, W = zbuf.shape
     for t in range(tris.shape[0]):
         a, b, c = tris[t, 0], tris[t, 1], tris[t, 2]
@@ -173,10 +165,13 @@ def _raster(px, py, pz, nrm, tris, mid, zbuf, ids, nbuf):
                     ids[j, i] = mid
                     for q in range(3):
                         nbuf[j, i, q] = l0 * nrm[a, q] + l1 * nrm[b, q] + l2 * nrm[c, q]
+                    for q in range(2):
+                        uvbuf[j, i, q] = l0 * uvc[t, 0, q] + l1 * uvc[t, 1, q] + l2 * uvc[t, 2, q]
 
 
 def _rock_colour(wx, wy):
-    """Grid-rock colour (k, 3) 0..1 at world points, as terrain shader 96 with no sand (flowtex)."""
+    """Grid-rock colour (k, 3) 0..1 at world points, as terrain shader 96 with no sand (flowtex). Used only
+    for a mesh whose colour texture is not found."""
     import flowtex
     _, hard, ramp, _ = flowtex.load_ground_textures()
     t = hard[0]
@@ -192,20 +187,35 @@ def _rock_colour(wx, wy):
     return (ramp[r0] + (ramp[r1] - ramp[r0]) * f) / 255
 
 
+def _sample(tx, u, v):
+    """Bilinear, wrapping sample of tx (h, w, 3) at UV (v = 0: first row)."""
+    h, w = tx.shape[:2]
+    x, y = u * w - 0.5, v * h - 0.5
+    x0, y0 = np.floor(x), np.floor(y)
+    fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+    x0, y0 = x0.astype(np.int64) % w, y0.astype(np.int64) % h
+    x1, y1 = (x0 + 1) % w, (y0 + 1) % h
+    return ((tx[y0, x0] * (1 - fx) + tx[y0, x1] * fx) * (1 - fy)
+            + (tx[y1, x0] * (1 - fx) + tx[y1, x1] * fx) * fy)
+
+
 def build(level, light):
     """(z, rgb, info) in grid orientation (row 0 first), R pixels per cell; light = dustview.LIGHT (grid axes:
-    x = columns, y = rows, z up). info = [(object, mesh, texture)]."""
+    x = columns, y = rows, z up). info = [(object, mesh, texture, has UVs)]."""
     meshes = placed_meshes(level)
     M = N * R
     zbuf = np.full((M, M), -np.inf, np.float32)
     ids = np.full((M, M), -1, np.int32)
     nbuf = np.zeros((M, M, 3), np.float32)
-    for mi, (_, _, _, w, t, n) in enumerate(meshes):
+    uvbuf = np.full((M, M, 2), np.nan, np.float32)
+    for mi, ms in enumerate(meshes):
+        w, t = ms['w'], ms['tris']
         if len(t) == 0:
             continue
+        uvc = ms['uv'] if ms['uv'] is not None else np.full((len(t), 3, 2), np.nan)
         px = (256 + w[:, 0] / CELL) * R
         py = (256 + w[:, 1] / CELL) * R
-        _raster(px, py, w[:, 2], n, t.astype(np.int64), mi, zbuf, ids, nbuf)
+        _raster(px, py, w[:, 2], ms['nrm'], t.astype(np.int64), uvc.astype(np.float64), mi, zbuf, ids, nbuf, uvbuf)
     rgb = np.zeros((M, M, 3), np.uint8)
     hit = ids >= 0
     if hit.any():
@@ -215,25 +225,28 @@ def build(level, light):
         nv[:, :2] *= CELL                                    # slope per cell, as dustview.shade
         nv /= np.maximum(np.linalg.norm(nv, axis=1, keepdims=True), 1e-9)
         nv *= np.sign(nv[:, 2:3] + 1e-12)                    # seen from above
-        lit = np.clip(nv @ np.asarray(light, np.float64), 0, 1) * 0.75 + 0.25
+        lit = np.clip(nv @ np.asarray(light, np.float64), 0, 1) * 0.8 + 0.2   # Dust_Character: sat(N.L) x 0.8 + 0.2
         wx = ((ii + 0.5) / R - 256) * CELL
         wy = ((jj + 0.5) / R - 256) * CELL
+        uv = uvbuf[jj, ii].astype(np.float64)
         col = np.empty((len(which), 3), np.float64)
-        for mi, m in enumerate(meshes):
+        for mi, ms in enumerate(meshes):
             sel = which == mi
             if not sel.any():
                 continue
-            tx = texture(m[2]) if m[2] else None
+            tx = texture(ms['tex']) if ms['tex'] else None
             if tx is None:
                 col[sel] = _rock_colour(wx[sel], wy[sel])
                 continue
-            h, wd = tx.shape[:2]
-            u = ((wx[sel] / GROUND_TILE) % 1.0 * wd).astype(np.int64) % wd
-            v = ((wy[sel] / GROUND_TILE) % 1.0 * h).astype(np.int64) % h
-            col[sel] = tx[v, u]
+            has = sel & np.isfinite(uv).all(1)
+            if has.any():                                    # the mesh's own UVs
+                col[has] = _sample(tx, uv[has, 0], uv[has, 1])
+            rest = sel & ~has                                # no UVs: projected from above
+            if rest.any():
+                col[rest] = _sample(tx, wx[rest] / GROUND_TILE, wy[rest] / GROUND_TILE)
         col *= lit[:, None]
         rgb[jj, ii] = np.clip(col * 255, 0, 255).astype(np.uint8)
-    return zbuf, rgb, [m[:3] for m in meshes]
+    return zbuf, rgb, [(ms['obj'], ms['mesh'], ms['tex'], ms['uv'] is not None) for ms in meshes]
 
 
 @numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
@@ -366,8 +379,8 @@ def main():
     t = time.time()
     z, rgb, info = build(level, light)
     print('built in %.1f s: %d meshes' % (time.time() - t, len(info)))
-    for o, m, tx in info:
-        print('  %-24s %-28s %s' % (o, m, tx))
+    for o, m, tx, has_uv in info:
+        print('  %-24s %-28s %-20s %s' % (o, m, tx, 'UVs' if has_uv else 'projected'))
     if len(sys.argv) > 2:
         import sav
         _, u = sav.read_sav(sys.argv[2])
