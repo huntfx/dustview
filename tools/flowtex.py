@@ -285,12 +285,14 @@ RAMP_V_HARD, RAMP_V_SOFT = 0.375, 0.625  # af4_TerrainRampUV c59 .z / .y as logg
 RAMP_U = 0.5               # ramp U = GroundParams.w (logged 0.75-1.0) - |view depth| x 0.0035: camera-dependent, chosen
 BUMP = 0.6                 # strength of the textures' normal perturbation against the cell slope (chosen)
 SHOW_VEGETATION = True     # natural view: plants from grid component 6 (textured view: the game's grass layer; plain view: ganja.colours)
-# Ground lighting as shader 96 (logged 2026-12-11, Story 2 and Story 10, the same values): light = c63.x + c63.y x
-# cloud/shadow x (N . sun x sun intensity + detail - 0.5), colour x light + cubemap(N) x c56 x texture normal z.
-# c63 = (0.125, 1.0); sun intensity = VS c33.w (f4_sunDir.w) 1.35; cloud term = WATER_CLOUD (the same cloud
-# texture and c65 as the water); shadows, the detail map and the AO term (g_SamplerCommonParams) are left out.
-GROUND_AMBIENT = 0.125         # c63.x
-SUN_INTENSITY = 1.35           # VS c33.w
+# Ground lighting. Shader 96 reads light = c63.x + c63.y x sat(shadow - cloud texture . c65) x (N . sun x 1.35 +
+# detail - 0.5) (c63 = (0.125, 1.0), logged), which taken literally is ~2x darker than the game's picture: the game's
+# opaque scene (Story 2, dump of 2026-12-11, cell by cell via the depth buffer, 18,552 visible dry cells) divided by
+# DustView's unlit ground colour gives ~0.85 on slopes facing away from the sun and ~1.5 facing it, bluer (blue
+# ~2x red / green: distance haze or a later pass, not read); least-squares light = 0.38 + 0.80 x max(N . sun, 0).
+# DustView uses that fit (the sun part scaled by the Clouds value, 0.80 at the default 0.58) plus the cubemap term.
+GROUND_AMBIENT = 0.38          # fitted (shader constant c63.x = 0.125)
+SUN_INTENSITY = 0.80 / 0.42    # fitted sun part / (1 - default cloud term): light = AMBIENT + this x (1 - cloud) x N . sun
 GROUND_SKY = (6.7, 8.1, 10.0)  # cubemap face +z mean (26.4, 31.4, 35.8) x c56 (0.255, 0.259, 0.278), 0..255
 LAVA_V = 0.125             # af4_TerrainRampUV .w (logged): the ramp's lava row; V above it is orange -> red
 LAVA_SCROLL = 1 + 0.92 * (0.0032 / (0.5 * 0.00293) - 1)   # lava's flow-texture speed vs water's (2.09): see _cell_fields
@@ -474,7 +476,7 @@ def _shade_textured(gxa, gya, sfa, oa, aa, wet, gy0, gx0, k, soft_t, hard_t, tpc
             px = -_lerp_at(gxa, cy0, cx0, cy1, cx1, fy, fx) + (nx * two - one) * bump
             py = -_lerp_at(gya, cy0, cx0, cy1, cx1, fy, fx) + (ny * two - one) * bump
             sh = (px * L0 + py * L1 + L2) / np.sqrt(px * px + py * py + one)
-            g = np.float32(GROUND_AMBIENT) + max(sh, np.float32(0)) * gain   # gain = sun intensity x (1 - cloud term)
+            g = np.float32(GROUND_AMBIENT) + max(sh, np.float32(0)) * gain   # gain = SUN_INTENSITY x (1 - cloud term)
             c0 = c0 * g + np.float32(GROUND_SKY[0])
             c1 = c1 * g + np.float32(GROUND_SKY[1])
             c2 = c2 * g + np.float32(GROUND_SKY[2])
