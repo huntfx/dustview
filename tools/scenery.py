@@ -10,11 +10,12 @@ whole island, put on by the mesh's own UVs.
 
 Built once per level (`Scenery.build`), in grid orientation, R pixels per cell:
   z    (N*R, N*R) float32  highest mesh point over each pixel (world z), -inf where no mesh
-  rgb  (N*R, N*R, 3) uint8 its colour: the texture at the mesh's own UVs (geo.read_mesh: the game's
-       faces, render vertices paired with them; projected straight down by world x / y where a mesh's
-       UVs could not be paired), times the lighting from DustView's light with the mesh's own vertex
-       normals, interpolated across each triangle and taken in cell units as dustview.shade does for the
-       grid. The game's mesh shader (Dust_Character, fxcache 362 and variants: colour = DiffuseAndMask x
+  albedo (N*R, N*R, 3) uint8 its unlit colour, and nrm (N*R, N*R, 3) int8 its normal; lighting is
+       applied per frame (_composite), so changing the sun needs no rebuild. Colour = the texture at the
+       mesh's own UVs (geo.read_mesh: the game's faces, render vertices paired with them; projected
+       straight down by world x / y where a mesh's UVs could not be paired). Normals = the mesh's own
+       vertex normals, interpolated across each triangle and taken in cell units as dustview.shade does
+       for the grid; lit with DustView's light. The game's mesh shader (Dust_Character, fxcache 362 and variants: colour = DiffuseAndMask x
        (0.2 + 0.8 x sat(N . sun)) x sun colour + env cubemap(N) x ambient x ClassicMask.b x classicConst.z;
        N bent by the normal map) mixes in no terrain or sand texture; DustView keeps the 0.2 / 0.8 split and
        leaves out the normal map, sun colour and env term (run-time constants)
@@ -199,9 +200,11 @@ def _sample(tx, u, v):
             + (tx[y1, x0] * (1 - fx) + tx[y1, x1] * fx) * fy)
 
 
-def build(level, light):
-    """(z, rgb, info) in grid orientation (row 0 first), R pixels per cell; light = dustview.LIGHT (grid axes:
-    x = columns, y = rows, z up). info = [(object, mesh, texture, has UVs)]."""
+def build(level):
+    """(z, albedo, nrm, info) in grid orientation (row 0 first), R pixels per cell: albedo (M, M, 3) uint8 =
+    the unlit texture colour, nrm (M, M, 3) int8 = unit normal x 127 in grid axes (x = columns, y = rows,
+    z up; slope per cell as dustview.shade; turned to face up). Lighting is applied per frame (_composite),
+    so a sun change needs no rebuild. info = [(object, mesh, texture, has UVs)]."""
     meshes = placed_meshes(level)
     M = N * R
     zbuf = np.full((M, M), -np.inf, np.float32)
@@ -217,6 +220,7 @@ def build(level, light):
         py = (256 + w[:, 1] / CELL) * R
         _raster(px, py, w[:, 2], ms['nrm'], t.astype(np.int64), uvc.astype(np.float64), mi, zbuf, ids, nbuf, uvbuf)
     rgb = np.zeros((M, M, 3), np.uint8)
+    nrm8 = np.zeros((M, M, 3), np.int8)
     hit = ids >= 0
     if hit.any():
         jj, ii = np.nonzero(hit)
@@ -225,7 +229,7 @@ def build(level, light):
         nv[:, :2] *= CELL                                    # slope per cell, as dustview.shade
         nv /= np.maximum(np.linalg.norm(nv, axis=1, keepdims=True), 1e-9)
         nv *= np.sign(nv[:, 2:3] + 1e-12)                    # seen from above
-        lit = np.clip(nv @ np.asarray(light, np.float64), 0, 1) * 0.8 + 0.2   # Dust_Character: sat(N.L) x 0.8 + 0.2
+        nrm8[jj, ii] = np.round(nv * 127).astype(np.int8)
         wx = ((ii + 0.5) / R - 256) * CELL
         wy = ((jj + 0.5) / R - 256) * CELL
         uv = uvbuf[jj, ii].astype(np.float64)
@@ -244,16 +248,24 @@ def build(level, light):
             rest = sel & ~has                                # no UVs: projected from above
             if rest.any():
                 col[rest] = _sample(tx, wx[rest] / GROUND_TILE, wy[rest] / GROUND_TILE)
-        col *= lit[:, None]
         rgb[jj, ii] = np.clip(col * 255, 0, 255).astype(np.uint8)
-    return zbuf, rgb, [(ms['obj'], ms['mesh'], ms['tex'], ms['uv'] is not None) for ms in meshes]
+    return zbuf, rgb, nrm8, [(ms['obj'], ms['mesh'], ms['tex'], ms['uv'] is not None) for ms in meshes]
+
+
+def lit_preview(rgb, nrm8, light):
+    """The albedo lit as _composite does (for check pictures)."""
+    n = nrm8.astype(np.float32) / 127
+    lit = np.clip(n @ np.asarray(light, np.float32), 0, 1) * 0.8 + 0.2
+    return np.clip(rgb * lit[..., None], 0, 255).astype(np.uint8)
 
 
 @numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
-def _composite(img, mz, mrgb, floor, wsurf, x0, y0, k, r0, r1, c0, c1, fade):
+def _composite(img, mz, mrgb, mn, lx, ly, lz, floor, wsurf, x0, y0, k, r0, r1, c0, c1, fade):
     """img (H, W, 3) uint8 screen pixels, drawn in place over rows r0..r1, cols c0..c1. Pixel (r, c) shows
-    display cell (y0 + (r + 0.5) / k, x0 + (c + 0.5) / k). mz / mrgb: mesh raster (display orientation, R per
-    cell); floor / wsurf: (N, N) display orientation, sampled bilinearly between cell centres."""
+    display cell (y0 + (r + 0.5) / k, x0 + (c + 0.5) / k). mz / mrgb / mn: mesh raster (display orientation, R
+    per cell; mn = normals x 127 in grid axes, so the light (lx, ly, lz) is dustview.LIGHT as is, whatever the
+    flip / rotation); lit as Dust_Character: sat(N . L) x 0.8 + 0.2. floor / wsurf: (N, N) display orientation,
+    sampled bilinearly between cell centres."""
     M = mz.shape[0]
     n = floor.shape[0]
     for r in numba.prange(r0, r1):
@@ -286,8 +298,11 @@ def _composite(img, mz, mrgb, floor, wsurf, x0, y0, k, r0, r1, c0, c1, fade):
             a = 0.0
             if ws > z:
                 a = 1.0 - np.exp(-(ws - z) / fade)
+            d = (mn[j, i, 0] * lx + mn[j, i, 1] * ly + mn[j, i, 2] * lz) / 127.0
+            lit = min(max(d, 0.0), 1.0) * 0.8 + 0.2
             for ch in range(3):
-                img[r, c, ch] = np.uint8(mrgb[j, i, ch] * (1 - a) + img[r, c, ch] * a + 0.5)
+                v = min(mrgb[j, i, ch] * lit, 255.0)
+                img[r, c, ch] = np.uint8(v * (1 - a) + img[r, c, ch] * a + 0.5)
 
 
 class Scenery:
@@ -295,19 +310,19 @@ class Scenery:
 
     def __init__(self, on_ready=None):
         self.on_ready = on_ready    # called (from the build thread) when a level's rasters are ready
-        self._built = {}            # (level, light) -> (z, rgb, info) or None (no meshes / no archive)
-        self._oriented = {}         # (level, light, flip, rotate) -> (z, rgb, bbox in display cells)
+        self._built = {}            # level -> (z, albedo, nrm, info) or None (no meshes / no archive)
+        self._oriented = {}         # (level, orientation) -> (z, albedo, nrm, bbox in display cells)
         self._busy = set()
         self._lock = threading.Lock()
         self.status = ''
 
     def _build_bg(self, key):
-        level, light = key
+        level = key
         try:
-            res = build(level, np.array(light))
-            if not res[2]:
+            res = build(level)
+            if not res[3]:
                 res = None
-            self.status = '%d meshes' % len(res[2]) if res else 'no scenery on this level'
+            self.status = '%d meshes' % len(res[3]) if res else 'no scenery on this level'
         except (KeyError, OSError, ValueError) as e:        # no NN.wor (story 7, challenge maps)
             res = None
             self.status = 'no scenery (%s)' % e.__class__.__name__
@@ -321,11 +336,10 @@ class Scenery:
         if self.on_ready:
             self.on_ready()
 
-    def get(self, level, light, orient):
-        """(z, rgb, (rmin, rmax, cmin, cmax) display cells) or None while building / when there is none.
-        orient = the App's orient function (rot90 + flip), applied to the rasters once."""
-        light = tuple(round(float(v), 4) for v in light)
-        key = (level, light)
+    def get(self, level, orient):
+        """(z, albedo, nrm, (rmin, rmax, cmin, cmax) display cells) or None while building / when there is
+        none. orient = the App's orient function (rot90 + flip), applied to the rasters once."""
+        key = level
         with self._lock:
             if key not in self._built:
                 if key not in self._busy:
@@ -336,27 +350,29 @@ class Scenery:
             res = self._built[key]
         if res is None:
             return None
-        okey = key + (orient(np.arange(4).reshape(2, 2)).tobytes(),)
+        okey = (key, orient(np.arange(4).reshape(2, 2)).tobytes())
         if okey not in self._oriented:
             if len(self._oriented) > 4:
                 self._oriented.clear()
             z = np.ascontiguousarray(orient(res[0]))
             rgb = np.ascontiguousarray(orient(res[1]))
+            nrm = np.ascontiguousarray(orient(res[2]))
             ys, xs = np.nonzero(np.isfinite(z))
             bbox = (ys.min() / R, (ys.max() + 1) / R, xs.min() / R, (xs.max() + 1) / R)
-            self._oriented[okey] = (z, rgb, bbox)
+            self._oriented[okey] = (z, rgb, nrm, bbox)
         return self._oriented[okey]
 
     def draw(self, img, level, light, orient, ground, lava, water, x0, y0, k):
         """Draw the scenery into img ((size, size, 3) uint8, C-contiguous, the visible window in display
         orientation: display cells from (y0, x0) at k pixels per cell), in place; returns img. ground / lava /
-        water: the frame's (N, N) arrays in grid orientation. Nothing is drawn until the level is built."""
+        water: the frame's (N, N) arrays in grid orientation; light = dustview.LIGHT (grid axes), applied per
+        frame. Nothing is drawn until the level is built."""
         if level is None:
             return img
-        got = self.get(level, light, orient)
+        got = self.get(level, orient)
         if got is None:
             return img
-        z, rgb, (ya, yb, xa, xb) = got
+        z, rgb, nrm, (ya, yb, xa, xb) = got
         size = img.shape[0]
         r0, r1 = max(int((ya - y0) * k) - 1, 0), min(int(np.ceil((yb - y0) * k)) + 1, size)
         c0, c1 = max(int((xa - x0) * k) - 1, 0), min(int(np.ceil((xb - x0) * k)) + 1, size)
@@ -365,7 +381,8 @@ class Scenery:
         floor = ground + lava
         fl = np.ascontiguousarray(orient(floor), np.float32)
         ws = np.ascontiguousarray(orient(floor + water), np.float32)
-        _composite(img, z, rgb, fl, ws, float(x0), float(y0), float(k), r0, r1, c0, c1, WATER_FADE)
+        lx, ly, lz = (float(v) for v in light)
+        _composite(img, z, rgb, nrm, lx, ly, lz, fl, ws, float(x0), float(y0), float(k), r0, r1, c0, c1, WATER_FADE)
         return img
 
 
@@ -377,7 +394,8 @@ def main():
     light = np.array([-0.6, -0.6, 0.55]) / np.linalg.norm([-0.6, -0.6, 0.55])
     import time
     t = time.time()
-    z, rgb, info = build(level, light)
+    z, alb, nrm8, info = build(level)
+    rgb = lit_preview(alb, nrm8, light)
     print('built in %.1f s: %d meshes' % (time.time() - t, len(info)))
     for o, m, tx, has_uv in info:
         print('  %-24s %-28s %-20s %s' % (o, m, tx, 'UVs' if has_uv else 'projected'))
