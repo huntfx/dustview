@@ -228,6 +228,7 @@ class ControlPanel:
         for attr, text in (('overlay', 'Sources, totems, repulsors (O)'),
                            ('game_tex', "Game textures (F): water flow, sand / rock, grass"),
                            ('show_limit', "Cursor limit (the game's; outside dimmed)"),
+                           ('show_scenery', 'Scenery meshes (islands, cliffs; natural view)'),
                            ('show_events', 'Terrain-change markers, live (D)')):
             v = self.checks[attr] = tk.BooleanVar(value=getattr(app, attr))
             self._check(box, text, v, lambda a=attr: self._set_flag(a)).pack(anchor='w')
@@ -454,7 +455,7 @@ class ControlPanel:
         self._look_labels()
 
     def _set_flag(self, attr):
-        if attr.startswith('show_') and attr not in ('show_limit', 'show_events'):
+        if attr.startswith('show_') and attr not in ('show_limit', 'show_events', 'show_scenery'):
             self.app.set_layer(attr, self.checks[attr].get())
             return
         setattr(self.app, attr, self.checks[attr].get())

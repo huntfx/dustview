@@ -21,7 +21,7 @@ if not exist "%VENV%\Scripts\python.exe" (
     exit /b 1
 )
 "%VENV%\Scripts\python.exe" -m pip install --upgrade pip
-"%VENV%\Scripts\python.exe" -m pip install numpy pillow numba
+"%VENV%\Scripts\python.exe" -m pip install numpy pillow numba scipy
 if errorlevel 1 (
     echo Installing packages failed.
     pause

@@ -2620,6 +2620,8 @@ class App:
         self.show_sand = self.show_rock = True
         self._layer_cache = None                         # ((frame id, layers off), filtered frame)
         self.show_limit = True                           # the game's cursor limit (tools/offmap.py), outside dimmed
+        self.show_scenery = True                         # the level's island / cliff meshes (tools/scenery.py)
+        self._scenery = None
         self._limit_masks, self._limit_px = {}, None     # (level, flip, rotate) -> display mask; screen-size cache
         self.drag = None                                 # (x, y, view_x0, view_y0, moved) while panning
         self.painting, self.paint_time = None, None      # +1 add / -1 remove while a mouse button is held
@@ -3477,6 +3479,21 @@ class App:
             self._limit_masks[key] = m
         return self._limit_masks[key]
 
+    def draw_scenery(self, img, fr):
+        """img: (size, size, 3) uint8 of the visible window in display orientation, drawn on in place and
+        returned. The level's scenery meshes standing on the grid (islands, cliffs; tools/scenery.py), hidden where the
+        floor or lava is higher and seen through water above them. Built from the game files on first use per
+        level (a few seconds, background thread); until then nothing is drawn."""
+        if self._scenery is None:
+            import scenery
+            self._scenery = scenery.Scenery(on_ready=self._scenery_ready)
+        return self._scenery.draw(img, level_number(self.src), LIGHT, self.orient, fr.ground, fr.lava, fr.water,
+                                  self.view_x0, self.view_y0, self.px_per_cell())
+
+    def _scenery_ready(self):
+        self.dirty = True
+        self._render_req.set()
+
     def draw_cursor_limit(self, img):
         """Dim what the game's cursor cannot reach and outline the limit in yellow, on the screen-sized image
         of the visible window. The screen-sized mask is cached per level / orientation / zoom / pan."""
@@ -3589,11 +3606,15 @@ class App:
                                           LIGHT, _LAVA_XS, _LAVA_CS, water_tex=self.flow_on)
             import flowtex
             sch = getattr(self.src, 'schedule', None)            # model mode: the script's RenderParam switches
-            render = tuple(getattr(sch, 'render', None) or (0,))  # (live / compare: entry 0)
-            hi = flowtex.apply_fog(hi, self.flow.level, render)  # the level's fog, evenly (flowtex.FOG_VIEW_DIST)
+            rparams = tuple(getattr(sch, 'render', None) or (0,))  # (live / compare: entry 0)
+            hi = np.ascontiguousarray(self.orient(hi))
+            if self.show_scenery:                    # before fog / grading, so the meshes get them too
+                hi = self.draw_scenery(hi, fr)
+                self.mark('draw: scenery')
+            hi = flowtex.apply_fog(hi, self.flow.level, rparams)  # the level's fog, evenly (flowtex.FOG_VIEW_DIST)
             if self.post_grade:                      # the game's final composite: bloom + colour curves
-                hi = flowtex.post_grade(hi, self.flow.level, render)   # the level's curves
-            img = Image.fromarray(np.ascontiguousarray(self.orient(hi)), 'RGB')
+                hi = flowtex.post_grade(hi, self.flow.level, rparams)   # the level's curves
+            img = Image.fromarray(np.ascontiguousarray(hi), 'RGB')
             self.flow_drawn = time.time()
         elif self.flow_on and self.view == 'natural':
             if self.zoom == 1:
@@ -3610,6 +3631,9 @@ class App:
                 smooth = self.smooth and self.zoom != 1
                 img = img.resize((size, size), Image.BILINEAR if smooth else Image.NEAREST, box=(x0, y0, x0 + v, y0 + v))
         self.mark('draw: shade/scale')
+        if self.show_scenery and self.view == 'natural' and not self.ground_tex:
+            img = Image.fromarray(self.draw_scenery(np.array(img), fr), 'RGB')
+            self.mark('draw: scenery')
         if self.show_limit:
             img = self.draw_cursor_limit(img)
         self.mark('draw: cursor limit')
