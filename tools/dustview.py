@@ -687,6 +687,60 @@ class LiveGame(Source):
         elif self.bar_peak is None:                    # first reading: rough until the next wrap
             self.bar_peak = m - pos + 1
 
+    _live_sch = None                             # (root rule IDs, LevelSchedule or None) for the Script tab
+    script_note = ''
+
+    def script_schedule(self, border_level=None):
+        """The level script as the game runs it, for the Script tab: a LevelSchedule of the matching level
+        file with the game's level time, rule-list clocks, rule states and running actions laid on
+        (live_script.apply_live; read on the calling thread, ~2 ms). None while the level file is being
+        found (background thread, first time ~3 s) or if there is none; script_note says why."""
+        r = getattr(self, 'script_reader', None)
+        if r is None:
+            self.script_note = 'connecting to the game...'
+            return None
+        try:
+            s = r.script()
+        except Exception:
+            s = None
+        if not s or not s['rules']:
+            self.script_note = 'no level script running in the game (menu or loading?)'
+            return None
+        ids = tuple(x['id'] for x in s['rules'])
+        cur = self._live_sch
+        if cur is None or cur[0] != ids:
+            if not getattr(self, '_sch_loading', False):
+                self._sch_loading = True
+                threading.Thread(target=self._load_live_schedule, args=(s, ids), daemon=True).start()
+            self.script_note = 'finding the level file for the running script...'
+            return None
+        sch = cur[1]
+        if sch is None:
+            self.script_note = "no level file has this script's rules (%d top-level rules)" % len(ids)
+            return None
+        try:
+            running, others = r.running(), r.others()
+        except Exception:
+            running, others = [], []
+        import live_script
+        if not live_script.apply_live(sch, s, running, others, border_level):
+            self.script_note = 'the running script differs from %s: rule states may be wrong' % sch.label
+        else:
+            self.script_note = ''
+        return sch
+
+    def _load_live_schedule(self, s, ids):
+        try:
+            import live_script, level_schedule
+            name = live_script.level_for(s)
+            sch = level_schedule.LevelSchedule(name) if name else None
+            if sch is not None:
+                sch.label = name
+        except Exception:
+            sch = None
+        self._live_sch = (ids, sch)
+        self._sch_loading = False
+
     def script_at(self, tick, reach=8):
         """The running actions at game tick `tick` (that tick's snapshot, else the latest one up to `reach`
         ticks earlier with the timers moved on by 1/31 s per tick); None if there is none."""

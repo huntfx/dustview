@@ -1,4 +1,7 @@
-"""DustView Script tab: what the level script (tools/level_schedule.py) is doing in model mode.
+"""DustView Script tab: what the level script is doing. Model mode: the model's own schedule
+(tools/level_schedule.py). Live game and compare mode: the game's own script state, read from its memory
+(tools/live_script.py: level time, rule-list clocks, rule states, firing times and running actions, laid onto
+the level file's schedule for the effect details; nothing is simulated).
 
 Sections: Now (level time, sea level, tide), Running (TerraForming brushes with progress, springs / vents
 switched on for a time, waves, tsunamis), Coming up (timed rules with countdowns, also the next run of a
@@ -110,13 +113,15 @@ class ScriptTab:
         self.show_noise = tk.BooleanVar(value=False)
         ttk.Checkbutton(f, text='Show tutorial / UI events', variable=self.show_noise, takefocus=False,
                         command=self.refresh).pack(anchor='w')
-        acts = ttk.LabelFrame(f, text='Player actions (script conditions)')
+        acts = ttk.LabelFrame(f, text='Player actions (script conditions, model mode)')
         acts.pack(fill='x', pady=(4, 0))
-        self.flag_vars = {}
+        self.flag_vars, self.flag_buttons = {}, []
         for flag, text in PLAYER_FLAGS:
             v = self.flag_vars[flag] = tk.BooleanVar(value=False)
-            ttk.Checkbutton(acts, text=text, variable=v, takefocus=False,
-                            command=lambda flag=flag, v=v: self._set_flag(flag, v.get())).pack(anchor='w')
+            b = ttk.Checkbutton(acts, text=text, variable=v, takefocus=False,
+                                command=lambda flag=flag, v=v: self._set_flag(flag, v.get()))
+            b.pack(anchor='w')
+            self.flag_buttons.append(b)
         self.tree = ttk.Treeview(f, columns=('when',), height=14, selectmode='browse', takefocus=False)
         self.tree.heading('#0', text='Event')
         self.tree.heading('when', text='When')
@@ -147,14 +152,38 @@ class ScriptTab:
 
     def _set_flag(self, flag, on):
         sch = self._schedule()
-        if sch is None:
+        if sch is None or getattr(sch, 'live', False):
             return
         (sch.flags.add if on else sch.flags.discard)(flag)
         self.refresh()
 
     # ---------------------------------------------------------------- data
+    def _live_game(self):
+        """The LiveGame whose script the tab shows (live view or compare mode), else None."""
+        src = self.app.src
+        if getattr(src, 'schedule', None) is not None:
+            return None
+        live = getattr(src, 'live', None)
+        if live is None and hasattr(src, 'script_schedule'):
+            live = src
+        return live if hasattr(live, 'script_schedule') else None
+
     def _schedule(self):
-        return getattr(self.app.src, 'schedule', None)
+        """Model mode: the model's schedule. Live / compare: the game's script state (LiveGame.script_schedule)."""
+        sch = getattr(self.app.src, 'schedule', None)
+        if sch is not None:
+            return sch
+        live = self._live_game()
+        if live is None:
+            return None
+        border = None
+        try:
+            import galileo
+            fr = getattr(live, 'last_frame', None) or self.app.frame
+            border = float(fr.params[galileo.PI['BorderWaterSurfaceHeight']])
+        except Exception:
+            pass
+        return live.script_schedule(border)
 
     def sync(self, force=False):
         now = time.time()
@@ -176,9 +205,16 @@ class ScriptTab:
         for s in self.sec.values():
             tree.delete(*tree.get_children(s))
         self.items = {}
+        live = getattr(sch, 'live', False)
+        for b in self.flag_buttons:
+            b.state(['disabled'] if live or sch is None else ['!disabled'])
         if sch is None:
-            self.now_text.set('The script runs in model mode: load a level or a save on the Map tab. (Taking over '
-                              'from the live game has no script.)')
+            lg = self._live_game()
+            if lg is not None:
+                self.now_text.set('Game script: %s' % (lg.script_note or 'waiting for the game...'))
+            else:
+                self.now_text.set('No script: load a level or a save on the Map tab, or connect to the game. (Taking '
+                                  'over from the live game has no script.)')
             self._draw_preview()
             return
         for flag, v in self.flag_vars.items():     # follow the schedule (a new level starts with none)
@@ -205,8 +241,11 @@ class ScriptTab:
         tide = ''
         if td is not None:
             tide = ', tide %s' % {1: 'falling', 2: 'low', 3: 'rising', 4: 'high'}.get(td['state'], '?')
-        self.now_text.set('Level time %s | sea level %.2f%s | %d sequences running'
-                          % (_fmt_time(sch.time), sch.border_level, tide, len(sch.lists) - 1))
+        live = getattr(sch, 'live', False)
+        note = getattr(self._live_game(), 'script_note', '') if live else ''
+        self.now_text.set('%sLevel time %s | sea level %.2f%s | %d sequences running%s'
+                          % ('From the game (%s): ' % getattr(sch, 'label', '?') if live else '', _fmt_time(sch.time),
+                             sch.border_level, tide, len(sch.lists) - 1, ('\n' + note) if note else ''))
         # running
         for tf in list(sch.terraforms):
             f = tf.f
@@ -223,6 +262,11 @@ class ScriptTab:
         for w in list(sch.waves):
             self._add('running', '%s on edge %d, amplitude %g' % (w['kind'], w['side'], w['amp']),
                       '%s/%gs' % (_fmt_time(w['t']), w['dur']), kind='wave', key=('wave', w['side'], w['kind']))
+        for o in list(getattr(sch, 'others', ())):  # live: the game's other running actions, by class name
+            if noise and any(o['name'].startswith(k) for k in NOISE):
+                continue
+            self._add('running', o['name'], ('%s/%s' % (_fmt_time(o['timer']), _fmt_time(o['duration'])))
+                      if o['duration'] > 0 else _fmt_time(o['timer']), kind='other', key=('o', o['name']))
         if td is not None:
             self._add('running', 'Tide (sea level %.2f)' % sch.border_level, {1: 'falling', 2: 'low', 3: 'rising',
                       4: 'high'}.get(td['state'], ''), kind='tide', tide=dict(td), level=sch.border_level, key=('tide',))
@@ -253,6 +297,17 @@ class ScriptTab:
                       kind='effect', e=e, eta=eta, pos=_effect_pos(e, sch),
                       key=('e', r['id'], e['name'], eta // 1))
         for r, effs, conds in wait[:20]:
+            if live:                                # the game keeps no met / not met per condition: show what they are
+                import script_conditions as sc
+                iid = self._add('waiting', ' + '.join(_effect_text(e) for e in effs)[:120], 'armed', kind='effect',
+                                e=effs[0], pos=_effect_pos(effs[0], sch), key=('w', r['id']))
+                for st in conds:
+                    try:
+                        text = sc.describe(st['c'])
+                    except Exception:
+                        text = st['c']['name']
+                    self.tree.insert(iid, 'end', text='if: ' + text, tags=('dim',))
+                continue
             states = [_cond_state(sch, c) for c in conds]
             ok = all(m for _, m in states)
             iid = self._add('waiting', ' + '.join(_effect_text(e) for e in effs)[:120], 'met' if ok else 'not met',
