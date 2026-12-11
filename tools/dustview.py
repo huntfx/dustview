@@ -888,6 +888,8 @@ class ModelSource(Source):
                 level = sch.sources()                # fresh dicts: 'activity' (burial) is set by the tick,
                 if waves:                            # so publish them only after it
                     self.P['BorderWaterSurfaceHeight'] = sch.border_level   # tide (kept as it was while off)
+            if self.sea_level is not None:           # Fun tab: custom sea level wins over the level / tide
+                self.P['BorderWaterSurfaceHeight'] = self.sea_level
             srcs, off = self._compose(level)         # minus removed / switched-off ones, plus placed ones
             G_before = self.G                        # the vegetation step reads this (game job order, below)
             G = self._fluid_tick(srcs)
@@ -902,7 +904,7 @@ class ModelSource(Source):
                 if SOURCE_STEP != 'off':
                     sch.write_back(srcs)
                 if waves and sch.profiles:
-                    dustsim.apply_edges(G, sch.border_level, sch.profiles)
+                    dustsim.apply_edges(G, self.P['BorderWaterSurfaceHeight'], sch.profiles)
             # the game queues its water jobs and the vegetation job side by side, both reading the grid from
             # before the step (GalileoSimulatorWater.dll UpdateSimulatorAndDisplay; findings/vegetation-fire-layers.md
             # "Job order"): so the plants see the ground / water of G_before, not this tick's
@@ -991,7 +993,72 @@ class ModelSource(Source):
         self.user_sources, self.removed, self.muted = [], set(), set()
         self._sources_changed()
 
-    helper = None                               # galileo.Resident running the game's own steps (job 0 water / lava,
+    # ---- Fun tab (not the game's behaviour; just for playing with the model)
+    sea_level = None                             # custom border sea level, None = the level's own (incl. tide)
+    _sea_saved = None
+
+    def set_sea_level(self, level):
+        """Hold the border sea level at `level` (replaces the tide and the level's own value every tick), or
+        give it back to the level (None). The fixed 32-cell outer band is refilled to the new level too: the
+        simulation never touches it, so it would otherwise keep showing the old sea."""
+        key = 'BorderWaterSurfaceHeight'
+        if level is not None and self.sea_level is None:
+            self._sea_saved = self.P[key]
+        if level is None:
+            if self.sea_level is None:
+                return
+            back = self.schedule.border_level if self.schedule is not None else self._sea_saved
+            self.sea_level = None
+            self.P[key] = float(back)
+        else:
+            self.sea_level = float(level)
+            self.P[key] = self.sea_level
+        lvl = self.P[key]
+        self.edit(lambda G: fill_outer_band(G, lvl))
+
+    def level_sea_level(self):
+        """The sea level the level itself would have now (script / tide), ignoring a custom one."""
+        if self.schedule is not None:
+            return self.schedule.border_level
+        return self._sea_saved if self.sea_level is not None else self.P['BorderWaterSurfaceHeight']
+
+    def remove_all_water(self):
+        """Empty every water cell on the map (lava, ground and sources left alone)."""
+        self.edit(remove_water)
+
+    def remove_all_lava(self):
+        self.edit(remove_lava)
+
+    def remove_all_sand(self):
+        self.edit(remove_sand)
+
+    def swap_water_lava(self):
+        self.edit(swap_water_lava)
+
+    def remove_all_plants(self):
+        self.edit_plants(remove_plants)
+
+    def _plant_table(self):
+        import vegsim
+        name = getattr(self, 'level_name', '') or ''
+        vc = self._veg_consts                    # the plant step's cached table (0.5 s to build the first time)
+        return vc[1] if vc is not None and vc[0] == name else vegsim.ganja_block(vegsim.level_set(name))
+
+    def ignite_all(self):
+        block = self._plant_table()
+        self.edit_plants(lambda ex, G: ignite_plants(ex, block))
+
+    def grow_all(self):
+        block = self._plant_table()
+        self.edit_plants(lambda ex, G: grow_plants(ex, G, block))
+
+    def edit_plants(self, fn):
+        """Queue fn(extra, G) (in-place change of grid components 6 / 7, vegetation and fire; G = the state
+        dict after this round's other edits, read only), applied with the other edits."""
+        with self.lock:
+            self.pending_plants = getattr(self, 'pending_plants', []) + [fn]
+
+    helper = None                              # galileo.Resident running the game's own steps (job 0 water / lava,
     helper_failed = False                        # job 4 vegetation / fire, the modifiers); one helper process
     mods_failed = False                          # the helper could not run modifiers (e.g. an old simstep.exe)
     _helper_consts = _helper_image = _helper_holds = None   # _helper_holds: state dict the helper's grid equals
@@ -1203,13 +1270,21 @@ class ModelSource(Source):
     def _apply_edits(self):
         with self.lock:
             todo, self.pending = self.pending, []
-        if not todo:
+            plant_todo, self.pending_plants = getattr(self, 'pending_plants', []), []
+        if not todo and not plant_todo:
             return
-        G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}   # a copy: read() may be converting the old state
-        for fn in todo:
-            fn(G)
+        G = self.G
+        if todo:
+            G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}   # a copy: read() may be converting the old state
+            for fn in todo:
+                fn(G)
+        ex = self.extra
+        if plant_todo and ex is not None and len(ex) > 7:
+            ex = ex.copy()                       # published frames keep the old layers
+            for fn in plant_todo:
+                fn(ex, G)
         with self.lock:
-            self.G, self.edits = G, self.edits + 1
+            self.G, self.extra, self.edits = G, ex, self.edits + 1
 
     def ticks_per_second(self):
         times = self.times
@@ -1236,7 +1311,7 @@ class ModelSource(Source):
         if self.schedule is not None:
             sch = self.schedule
             last = sch.events[-1] if sch.events else None
-            extra = ' | level time %.0fs, border %.2f%s%s' % (sch.time, sch.border_level, ' | raining' if sch.rain_sources else '', (' | last script event at %.0fs: %s' % (last[0], last[1][:70])) if last else '')
+            extra = ' | level time %.0fs, border %s%s%s' % (sch.time, ('%.2f' % sch.border_level) if self.sea_level is None else ('%.2f (custom)' % self.sea_level),' | raining' if sch.rain_sources else '', (' | last script event at %.0fs: %s' % (last[0], last[1][:70])) if last else '')
         note = getattr(self, 'progress_note', '')
         vil = (' | villages %d/%d%s (click a totem: village on/off)' % (sum(1 for t in self.totems if t.get('built')), len(self.totems),
                                                                (', from ' + note) if note else '')) if self.totems else ''
@@ -1877,6 +1952,115 @@ TERRAFORM_STEP = 'game'       # the level script's TerraForming brushes: 'off' |
 VEGETATION_STEP = 'model'     # 'off' | 'game' (the game's own vegetation / fire step via the helper) | 'model'
                               # (ganja_step / ganja_step_nb, our re-implementation, exact against the DLL)
 STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model'}
+
+
+def remove_water(G):
+    """Fun tab: empty every water cell (lava = negative W, left alone), with its mud and stored outflows."""
+    w = G['W'] > 0
+    G['W'][w] = 0
+    G['sed'][w] = 0
+    G['F'][:, w] = 0
+
+
+def remove_lava(G):
+    """Fun tab: empty every lava cell (negative W; sed holds its temperature)."""
+    w = G['W'] < 0
+    G['W'][w] = 0
+    G['sed'][w] = 0
+    G['F'][:, w] = 0
+
+
+def remove_sand(G):
+    """Fun tab: take away all soft ground inside the simulated area (the fixed outer band keeps its own),
+    leaving the rock under it; water depths are kept, so the water surface drops with the ground."""
+    S = dustsim.SKIP
+    T, so = G['T'][S:-S, S:-S], G['soft'][S:-S, S:-S]
+    T -= so
+    so[:] = 0
+
+
+def swap_water_lava(G):
+    """Fun tab: water becomes lava of the same depth at a fresh vent's heat, lava becomes clean water (inside
+    the simulated area; the sea at the edge stays water). The stored outflows (momentum) are kept; the next
+    step caps them by the new fluid's own limits (lava's flux mask and yield threshold)."""
+    S = dustsim.SKIP
+    W, sed, F = G['W'][S:-S, S:-S], G['sed'][S:-S, S:-S], G['F'][:, S:-S, S:-S]
+    water, lava = W > 1e-3, W < 0
+    W[water | lava] = -W[water | lava]
+    film = (W > 0) & (W <= 1e-3)                  # thin films: just gone
+    W[film] = 0
+    sed[film] = 0
+    F[:, film] = 0
+    sed[water] = LAVA_TEMPERATURE
+    sed[lava] = 0
+
+
+COVER_TYPES = range(1, 9)        # ground-cover plants (1-4 spread, 5-8 their later forms); 9 / 10 trees, 11-14 village
+
+
+def grow_plants(ex, G, block):
+    """Fun tab: cover the map. Every bare (type 0, not burning) cell inside 33..478 with enough sand
+    (sand x 128 > SoftGroundQuantityMin 10) and no lava gets the most common cover plant on the map that can
+    live in its water depth (LifeWaterMin <= round(depth x 128) < LifeWaterMax, the step's viability rule;
+    types 1-4 when the map has none), fully grown and flowering: vegetation time spread over the flowering
+    window by the cell's random nibble, display bits as a grown plant (static, index 1, TimeAnim a 255; the
+    step recomputes them). block = vegsim.ganja_block (per-type table, findings/vegetation-fire-layers.md)."""
+    blk = np.frombuffer(bytes(block), np.uint8).astype(np.int64)
+    tab = lambda off: blk[off:off + 16] | (blk[off + 0x10:off + 0x20] << 8)
+    life_min, life_max = tab(0x100), tab(0x120)
+    rand, evolve, adult, fl_start, fl_stop = tab(0x40), tab(0x60), tab(0x80), tab(0xC0), tab(0xE0)
+    a, b = 33, 479
+    c6, c7 = ex[6][a:b, a:b], ex[7][a:b, a:b]
+    W, soft = G['W'][a:b, a:b], G['soft'][a:b, a:b]
+    types = (c6 & 15).astype(np.int64)
+    counts = np.bincount(types.ravel(), minlength=16)
+    order = sorted((t for t in COVER_TYPES if counts[t]), key=lambda t: -counts[t]) or [1, 2, 3, 4]
+    w = np.where(W > 0, np.round(W * 128), 0)
+    free = (types == 0) & ((c6 & 0x40) == 0) & (W >= 0) & (np.round(soft * 128) > 10)
+    new = np.zeros(types.shape, np.int64)
+    for t in order:
+        fits = free & (new == 0) & (w >= life_min[t]) & (w < life_max[t])
+        new[fits] = t
+    cells = new != 0
+    t = new[cells]
+    r = ((c6[cells] >> 8) & 15).astype(np.int64)
+    re = rand[t] + r + evolve[t]                         # end of youth
+    start = fl_start[t]
+    span = np.maximum(np.minimum(fl_stop[t], adult[t]) - start - 1, 0)
+    vt = re + start + (span * r) // 16                   # inside the flowering window, staggered per cell
+    c6[cells] = (t | 0x30 | (r << 8) | (1 << 13) | (1 << 14) | (255 << 16)).astype(np.uint32)
+    c7[cells] = np.minimum(vt, 0xFFFF).astype(np.uint32)
+    return int(cells.sum())
+
+
+def remove_plants(ex, G=None):
+    """Fun tab: every cell bare ground (component 6: type 0, status 1 = 0x10, its random nibble kept;
+    component 7 timers 0), as a cell is after a fire has passed; nothing grows back without a plant nearby."""
+    ex[6] = (ex[6] & np.uint32(0x0F00)) | np.uint32(0x10)
+    ex[7] = 0
+
+
+def ignite_plants(ex, block, G=None):
+    """Fun tab: set every plant inside cells 33..478 burning, the way a fire tree's burst lights its neighbours
+    (dustsim.tree_fire_burst): fire bit + fire time = FireIgnition[type] + 17. block = vegsim.ganja_block."""
+    c6, c7 = ex[6][33:479, 33:479], ex[7][33:479, 33:479]
+    t = (c6 & 15).astype(np.int64)
+    lit = (t != 0) & ((c6 & 0x40) == 0)
+    blk = np.frombuffer(bytes(block), np.uint8).astype(np.int64)
+    v = np.minimum(blk[t] | (blk[0x10 + t] << 8), 0xFFFF - dustsim.TREE_FIRE_BASE) + dustsim.TREE_FIRE_BASE
+    c6[lit] |= np.uint32(0x40)
+    c7[lit] = (c7[lit] & np.uint32(0xFFFF)) | (v[lit].astype(np.uint32) << np.uint32(16))
+
+
+def fill_outer_band(G, level):
+    """Fun tab: set the water of the fixed outer band (rows / cols 0-31 and 480-511, never stepped) to the
+    sea level `level`, so a custom sea level also shows there. Lava cells there are left alone."""
+    band = np.ones(G['W'].shape, bool)
+    band[dustsim.SKIP:-dustsim.SKIP, dustsim.SKIP:-dustsim.SKIP] = False
+    band &= G['W'] >= 0
+    G['W'][band] = np.maximum(np.float32(level) - G['T'][band], 0)
+    G['sed'][band] = 0
+    G['F'][:, band] = 0
 
 
 def brush_edit(tool, col, row, radius, amount, P, temperature=LAVA_TEMPERATURE):
@@ -2577,6 +2761,22 @@ class App:
         if self.is_model():
             self.src.clear_placed()
             self.say('placed sources removed, level sources restored')
+
+    # ---- Fun tab (model mode)
+    def set_sea_level(self, level):
+        """Custom border sea level (None = back to the level's own / its tide)."""
+        if self.is_model():
+            self.src.set_sea_level(level)
+            self.say('sea level %s' % ('back to the level\'s own' if level is None else 'held at %.1f' % level))
+
+    def fun(self, action, message):
+        """Fun tab buttons: ModelSource.<action>() (model mode only)."""
+        if self.is_model():
+            getattr(self.src, action)()
+            self.say(message)
+
+    def remove_all_water(self):
+        self.fun('remove_all_water', 'all water removed (the sea flows back in from the edge unless the sea level is below the ground there)')
 
     def start_paint(self, e, sign):
         if self.tool == 'slice':                 # right button: point B

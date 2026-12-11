@@ -7,7 +7,9 @@ then tabs: Map (pick a level, then one of its saves or New, all profiles), Model
 villages), Script (what the level script is doing: running / upcoming events, conditions, preview graphs;
 tools/dustview_script.py), Edit (paint water / lava / sand / rock with the game's own modifiers, model mode), View (views
 incl. the engine-texture dropdown, overlays, display), Slice (pick two points on the map for a side-on
-cross-section in its own window: rock, sand, water / lava, air; tools/dustslice.py).
+cross-section in its own window: rock, sand, water / lava, air; tools/dustslice.py), Fun (toys that are not
+the game's behaviour, model mode: custom sea level, whole-map buttons: remove water / lava / sand / plants, swap
+water and lava, set everything on fire).
 """
 import os, sys
 import tkinter as tk
@@ -24,6 +26,7 @@ TOOL_LABELS = (('inspect', 'View (drag pans, wheel zooms; click a totem: village
                ('totem', 'Totem (left places one with a village, right removes, middle: village on / off)'))
 EMPTY_MAP = 'New (the level as shipped, no villages)'
 SPEED_LABELS = ((1, '1x'), (2, '2x'), (4, '4x'), (0, 'max'))
+SEA_LEVEL_MAX = 100                                  # Fun tab slider top (story levels' sea ~30-45, ground up to ~70-80)
 
 
 class ControlPanel:
@@ -50,8 +53,8 @@ class ControlPanel:
         # ---- tabs: Map / Model / View
         self.tabs = ttk.Notebook(f, takefocus=False)
         self.tabs.pack(fill='both', expand=True)
-        tab_map, tab_model, tab_script, tab_edit, tab_view, tab_slice = (
-            self._tab(t) for t in ('Map', 'Model', 'Script', 'Edit', 'View', 'Slice'))
+        tab_map, tab_model, tab_script, tab_edit, tab_view, tab_slice, tab_fun = (
+            self._tab(t) for t in ('Map', 'Model', 'Script', 'Edit', 'View', 'Slice', 'Fun'))
         self.tab_script = tab_script
         import dustview_script
         self.script = dustview_script.ScriptTab(tab_script, app)
@@ -275,6 +278,34 @@ class ControlPanel:
                                   '(marked on the map in yellow).',
                   wraplength=260, foreground='#666').pack(fill='x', pady=(4, 0))
 
+        # ---- fun: things the game does not do (model mode)
+        box = self._section('Sea level', tab_fun)
+        self.sea_custom = tk.BooleanVar(value=False)
+        self.sea_check = self._check(box, 'Custom sea level', self.sea_custom, self._sea_toggled)
+        self.sea_check.pack(anchor='w')
+        row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
+        self.sea_value = tk.DoubleVar(value=0.0)
+        self.sea_text = tk.StringVar()
+        self.sea_scale = ttk.Scale(row, from_=0, to=SEA_LEVEL_MAX, variable=self.sea_value, takefocus=False,
+                                   command=lambda v: self._sea_moved(float(v)))
+        self.sea_scale.pack(side='left', fill='x', expand=True)
+        ttk.Label(row, textvariable=self.sea_text, width=7).pack(side='left')
+        self.sea_own_text = tk.StringVar()
+        ttk.Label(box, textvariable=self.sea_own_text, foreground='#666').pack(anchor='w')
+        box = ttk.Frame(tab_fun, padding=(6, 3)); box.pack(fill='x', pady=(0, 5))
+        self.fun_btns = []
+        for text, action, message in (
+                ('Remove all water', 'remove_all_water', 'all water removed'),
+                ('Remove all lava', 'remove_all_lava', 'all lava removed'),
+                ('Remove all sand', 'remove_all_sand', 'all sand removed'),
+                ('Remove all plants', 'remove_all_plants', 'all plants removed'),
+                ('Grow plants everywhere', 'grow_all', 'plants grown wherever they can live'),
+                ('Swap water and lava', 'swap_water_lava', 'water and lava swapped'),
+                ('Set everything on fire', 'ignite_all', 'every plant set on fire')):
+            b = self._button(box, text, lambda a=action, m=message: app.fun(a, m))
+            b.pack(fill='x', pady=(0, 2))
+            self.fun_btns.append(b)
+
         ttk.Label(f, text='Hover the map for cell values.  Esc quits.', foreground='#666').pack(anchor='w', pady=(6, 0))
 
     # ---- widget helpers (no keyboard focus, so Space / letters keep working as shortcuts)
@@ -333,6 +364,17 @@ class ControlPanel:
             return
         setattr(self.app, attr, self.checks[attr].get())
         self.app.dirty = True
+
+    def _sea_toggled(self):
+        self.app.set_sea_level(round(self.sea_value.get(), 1) if self.sea_custom.get() else None)
+
+    def _sea_moved(self, v):
+        if not self.app.is_model():
+            return
+        self.sea_custom.set(True)
+        level = round(v, 1)
+        if getattr(self.app.src, 'sea_level', None) != level:
+            self.app.src.set_sea_level(level)     # straight to the model: no status message per slider step
 
     def _set_texture(self):
         i = self.tex_labels.index(self.texture.get())
@@ -445,6 +487,19 @@ class ControlPanel:
         self._put(self.flip, bool(app.flip))
         self._put(self.scale, app.scale)
         self._sync_totems(src if model else None)
+        for w in [self.sea_check, self.sea_scale] + self.fun_btns:
+            self._enable(w, model)
+        if model:
+            custom = src.sea_level
+            own = src.level_sea_level()
+            self._put(self.sea_custom, custom is not None)
+            if custom is None:                      # the slider waits at the level's own height
+                self._put(self.sea_value, round(own, 1))
+            self._put(self.sea_text, '%.1f' % (own if custom is None else custom))
+            self._put(self.sea_own_text, "Level's own now: %.1f%s" % (
+                own, ' (tide)' if getattr(src.schedule, 'tide', None) is not None else ''))
+        else:
+            self._put(self.sea_own_text, '')
         a, b = app.slice_a, app.slice_b
         fmt = lambda c: 'col %d, row %d' % (c[1], c[0]) if c else '(not set)'
         text = 'A: %s\nB: %s' % (fmt(a), fmt(b))
