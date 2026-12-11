@@ -682,6 +682,111 @@ def load_water_ramp(material):
     return _TEX_CACHE[key]
 
 
+# The game's final composite (fxcache 151, colour grading; read 2026-12-11 from a hook dump on Story 2, where it
+# reproduces the game's back buffer to 0.3 colour levels median): colour = scene + bloom, then a 16-entry curve
+# per channel (samp_ColoremapR 16 x 1 L8 for red; samp_ColoremapGB 16 x 16 A8L8: L by green, A by blue), bilinear.
+# Bloom (fxcache 136 at quarter resolution): (scene - f4_Treshold) x f4_BloomBooster.x, kept >= 0, then blurred;
+# fitted against the dumped bloom: Gaussian sigma 5 % of the screen width, x 1.24 (mean error 0.85 levels).
+POST_CURVES = (   # 16 entries per channel, 0..255, as the game uploaded them on Story 2 (dynamic textures)
+    (0, 13, 29, 47, 68, 90, 113, 136, 157, 178, 196, 212, 226, 238, 248, 255),
+    (0, 10, 24, 40, 60, 81, 104, 128, 151, 173, 194, 213, 229, 241, 250, 255),
+    (0, 13, 27, 42, 59, 76, 94, 112, 131, 150, 168, 187, 205, 222, 239, 255))
+POST_THRESHOLD = (0.33, 0.35, 0.36)   # f4_Treshold (logged c2)
+POST_BOOST = 1.39                     # f4_BloomBooster.x (logged c7)
+POST_BLOOM_SIGMA = 0.05               # blur, fraction of the image width (fitted: 16 px of the 320 px bloom target)
+POST_BLOOM_GAIN = 1.24                # fitted with that blur
+_POST_LUT = None
+
+
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
+def _post_bright(img, q, thr, boost):
+    """Quarter-resolution bright pass: block mean of q x q pixels, (mean - threshold) x boost, kept >= 0."""
+    hq, wq = img.shape[0] // q, img.shape[1] // q
+    out = np.empty((hq, wq, 3), np.float32)
+    inv = np.float32(1.0 / (255.0 * q * q))
+    for y in numba.prange(hq):
+        for x in range(wq):
+            for c in range(3):
+                t = 0
+                for dy in range(q):
+                    for dx in range(q):
+                        t += img[y * q + dy, x * q + dx, c]
+                out[y, x, c] = max((np.float32(t) * inv - thr[c]) * boost, np.float32(0))
+    return out
+
+
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
+def _post_blur(a, r, passes):
+    """passes box blurs of radius r along both axes (edges clamped); ~ a Gaussian for passes = 3."""
+    h, w = a.shape[0], a.shape[1]
+    inv = np.float32(1.0 / (2 * r + 1))
+    for _ in range(passes):
+        b = np.empty_like(a)
+        for y in numba.prange(h):
+            for c in range(3):
+                acc = np.float32(0)
+                for k in range(-r, r + 1):
+                    acc += a[y, min(max(k, 0), w - 1), c]
+                for x in range(w):
+                    b[y, x, c] = acc * inv
+                    acc += a[y, min(x + r + 1, w - 1), c] - a[y, max(x - r, 0), c]
+        a = b
+    for _ in range(passes):
+        b = np.empty_like(a)
+        for x in numba.prange(w):
+            for c in range(3):
+                acc = np.float32(0)
+                for k in range(-r, r + 1):
+                    acc += a[min(max(k, 0), h - 1), x, c]
+                for y in range(h):
+                    b[y, x, c] = acc * inv
+                    acc += a[min(y + r + 1, h - 1), x, c] - a[max(y - r, 0), x, c]
+        a = b
+    return a
+
+
+@numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
+def _post_apply(img, bloom, q, lut, out):
+    """out = curve(img + bloom upsampled bilinearly from quarter resolution), per channel."""
+    h, w = img.shape[0], img.shape[1]
+    hq, wq = bloom.shape[0], bloom.shape[1]
+    for y in numba.prange(h):
+        fy = (y + np.float32(0.5)) / q - np.float32(0.5)
+        y0 = min(max(int(np.floor(fy)), 0), hq - 1); y1 = min(y0 + 1, hq - 1)
+        ty = min(max(fy - y0, np.float32(0)), np.float32(1))
+        for x in range(w):
+            fx = (x + np.float32(0.5)) / q - np.float32(0.5)
+            x0 = min(max(int(np.floor(fx)), 0), wq - 1); x1 = min(x0 + 1, wq - 1)
+            tx = min(max(fx - x0, np.float32(0)), np.float32(1))
+            for c in range(3):
+                b = ((bloom[y0, x0, c] * (1 - tx) + bloom[y0, x1, c] * tx) * (1 - ty) +
+                     (bloom[y1, x0, c] * (1 - tx) + bloom[y1, x1, c] * tx) * ty)
+                v = min(int(img[y, x, c] + b + np.float32(0.5)), 255)
+                out[y, x, c] = lut[c, v]
+
+
+def post_grade(img):
+    """The game's final composite on a finished RGB uint8 image (H, W, 3): bloom from the image itself, added,
+    then the colour curves. Returns a new uint8 image."""
+    global _POST_LUT
+    if _POST_LUT is None:
+        x = np.clip(np.arange(256) / 255.0 * 16 - 0.5, 0, 15)
+        i = np.floor(x).astype(int); j = np.minimum(i + 1, 15); f = x - i
+        _POST_LUT = np.ascontiguousarray(np.stack([np.round(np.array(c, float)[i] * (1 - f) + np.array(c, float)[j] * f)
+                                                   for c in POST_CURVES]).astype(np.uint8))
+    img = np.ascontiguousarray(img)
+    q = 4                                                      # quarter resolution, as the game
+    if img.shape[0] < q or img.shape[1] < q:
+        return img.copy()
+    bright = _post_bright(img, q, np.array(POST_THRESHOLD, np.float32), np.float32(POST_BOOST))
+    sigma = POST_BLOOM_SIGMA * bright.shape[1]                 # three box passes ~ a Gaussian of this sigma
+    r = max(0, int(round((np.sqrt(4 * sigma * sigma + 1) - 1) / 2)))
+    bloom = _post_blur(bright, r, 3) * np.float32(POST_BLOOM_GAIN * 255) if r else bright * np.float32(POST_BLOOM_GAIN * 255)
+    out = np.empty_like(img)
+    _post_apply(img, np.ascontiguousarray(bloom, np.float32), q, _POST_LUT, out)
+    return out
+
+
 def water_sky_colour():
     """Reflection of the sky cubemap (skyBox_good_orient, all five water materials) for flat water seen by
     the game's camera: the cube averaged over every heading at WATER_SKY_ELEVATION, as RGB float32 0..1

@@ -2521,6 +2521,7 @@ class App:
         self.zoom, self.view_x0, self.view_y0 = 1.0, 0.0, 0.0   # zoom and the top-left display cell shown
         self.smooth = True                               # interpolate when zoomed (False: crisp cells)
         self.ground_tex = True                           # natural view: the game's sand / rock textures
+        self.post_grade = True                           # textured natural view: the game's bloom + colour curves (flowtex.post_grade)
         self.show_plants = True                          # natural view: plants / fire (flowtex.SHOW_VEGETATION)
         self.show_water = self.show_lava = True          # natural view layers (View tab "Layers"; App.view_frame)
         self.show_sand = self.show_rock = True
@@ -3485,6 +3486,9 @@ class App:
             (ra, ca), (rb, cb) = self.display_to_grid(y0, x0), self.display_to_grid(y0 + v, x0 + v)
             hi = self.flow.shade_textured(fr, self.flow_time, min(ra, rb), min(ca, cb), self.px_per_cell(), size,
                                           LIGHT, _LAVA_XS, _LAVA_CS, water_tex=self.flow_on)
+            if self.post_grade:                      # the game's final composite: bloom + colour curves
+                import flowtex
+                hi = flowtex.post_grade(hi)
             img = Image.fromarray(np.ascontiguousarray(self.orient(hi)), 'RGB')
             self.flow_drawn = time.time()
         elif self.flow_on and self.view == 'natural':

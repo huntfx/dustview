@@ -256,6 +256,8 @@ class ControlPanel:
             ttk.Scale(row, from_=lo, to=hi, variable=var, command=cmd, takefocus=False).pack(side='left', fill='x', expand=True)
             t = self.look_texts[key] = tk.StringVar()
             ttk.Label(row, textvariable=t, width=6).pack(side='left')
+        v = self.checks['post_grade'] = tk.BooleanVar(value=app.post_grade)
+        self._check(box, 'Game colour grading', v, lambda: self._set_flag('post_grade')).pack(anchor='w', pady=(2, 0))
         self._button(box, 'Game defaults', self._look_defaults).pack(anchor='w', pady=(4, 0))
         self._look_labels()
 
@@ -428,6 +430,7 @@ class ControlPanel:
         self.sun_level.set(True)
         self.app.set_sun(from_level=True)
         self.app.set_water_look(override=None, cloud=0.58, tilt=60.0)
+        self.checks['post_grade'].set(True); self._set_flag('post_grade')
         self._look_labels()
 
     def _set_flag(self, attr):

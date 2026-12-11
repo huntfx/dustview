@@ -22,6 +22,8 @@
 //   dustdump_<pass>_s<stage>.bin next to the DLL (header: u32 width, height, format, pitch; then rows),
 //   if they can be read (managed / system-memory / dynamic textures by LockRect, render targets by
 //   GetRenderTargetData).
+// The final composite (kind "post": shaders with samp_ColoremapR, colour grading) logs c0-c31, its sampler states and
+// sRGB states; with F3 its textures are dumped and the back buffer at the next Present (dustdump_backbuffer_s0.bin).
 // Shader 117 (the final water pass, kind "water") also logs, at each full log: its camera matrix c50-c52
 //   (ViewI), the cloud constants c65-c66, the vertex-shader constants c20-c36 last set (VS_DustConst:
 //   g_mWorld, ..., f4_sunDir c33) and the address modes of samplers 3 (water ramp) and 8 (cubemap).
@@ -71,13 +73,14 @@ static IDirect3DPixelShader9 *g_curPS;
 static DWORD g_frame;
 
 // water pass kinds, recognised by names in the shader's constant table
-enum { K_NONE = 0, K_UVSCROLL, K_WATER, K_FOAMPACK, K_PARAMS, K_OTHERWATER, K_CONVERT, K_TERRAIN, K_LAVA, K_FLOWWRITER, K_COUNT };
-static const char *kKindName[K_COUNT] = { "none", "uvscroll", "water", "foampack", "params", "otherwater", "convert", "terrain", "lava", "flowwriter" };
+enum { K_NONE = 0, K_UVSCROLL, K_WATER, K_FOAMPACK, K_PARAMS, K_OTHERWATER, K_CONVERT, K_TERRAIN, K_LAVA, K_FLOWWRITER, K_POST, K_COUNT };
+static const char *kKindName[K_COUNT] = { "none", "uvscroll", "water", "foampack", "params", "otherwater", "convert", "terrain", "lava", "flowwriter", "post" };
 struct ShaderKind { IDirect3DPixelShader9 *ps; int kind; };
 static ShaderKind g_kinds[512];
 static int g_nkinds;
 static DWORD g_lastLog[K_COUNT];
 static LONG g_dumpPending[K_COUNT];
+static LONG g_bbPending;                   // dump the back buffer at the next Present (after a post-pass dump)
 
 static bool Has(const BYTE *b, UINT n, const char *s) {
     size_t m = strlen(s);
@@ -96,7 +99,8 @@ static int Classify(IDirect3DPixelShader9 *ps) {
         BYTE *buf = (BYTE *)malloc(n);
         if (buf && SUCCEEDED(ps->GetFunction(buf, &n))) {
             UINT m = n < 4096 ? n : 4096;
-            if (Has(buf, m, "g_SamplerLava")) kind = K_LAVA;                   // fxcache 97 / 299 / 364: terrain with lava
+            if (Has(buf, m, "samp_ColoremapR")) kind = K_POST;                  // fxcache 137 / 151 / 184 / 248 / 252 / 255: final composite with colour grading
+            else if (Has(buf, m, "g_SamplerLava")) kind = K_LAVA;                   // fxcache 97 / 299 / 364: terrain with lava
             else if (Has(buf, m, "af4_TerrainRampUV")) kind = K_TERRAIN;            // fxcache 96: sand / rock terrain
             else if (Has(buf, m, "samp_MatWeigthTex")) kind = K_CONVERT;          // fxcache 105 / 343: builds WaterParams
             else if (Has(buf, m, "g_SamplerPreviousUV")) kind = K_UVSCROLL;
@@ -270,6 +274,21 @@ static void OnDraw(IDirect3DDevice9 *dev) {
             for (int r = 20; r <= 36; r++)
                 Log("d3d:    vs c%d %12.6f %12.6f %12.6f %12.6f", r, g_vsConst[r][0], g_vsConst[r][1], g_vsConst[r][2], g_vsConst[r][3]);
         }
+        if (kind == K_POST) {                         // colour grading pass: all low constants (c12 = f4_SaturationParams), samplers
+            for (int r = 0; r <= 31; r++)
+                Log("d3d:    c%d %12.6f %12.6f %12.6f %12.6f", r, g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
+            for (int st = 0; st < 16; st++) {
+                if (!g_tex[st]) continue;
+                DWORD au = 0, av = 0, mn = 0, mg = 0, mp = 0, srgb = 0;
+                dev->GetSamplerState(st, D3DSAMP_ADDRESSU, &au); dev->GetSamplerState(st, D3DSAMP_ADDRESSV, &av);
+                dev->GetSamplerState(st, D3DSAMP_MINFILTER, &mn); dev->GetSamplerState(st, D3DSAMP_MAGFILTER, &mg);
+                dev->GetSamplerState(st, D3DSAMP_MIPFILTER, &mp); dev->GetSamplerState(st, D3DSAMP_SRGBTEXTURE, &srgb);
+                Log("d3d:    sampler s%d address u %u v %u (1 wrap, 3 clamp), filter min %u mag %u mip %u, srgb %u", st, au, av, mn, mg, mp, srgb);
+            }
+            DWORD wsrgb = 0; dev->GetRenderState(D3DRS_SRGBWRITEENABLE, &wsrgb);
+            Log("d3d:    srgb write %u, render target %p", wsrgb, g_rt0);
+            if (dump) g_bbPending = 1;
+        }
         if (kind == K_WATER) {
             for (int r = 50; r <= 52; r++)
                 Log("d3d:    c%d ViewI %12.6f %12.6f %12.6f %12.6f", r, g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
@@ -344,6 +363,10 @@ static HRESULT STDMETHODCALLTYPE Hk_Present(IDirect3DDevice9 *d, CONST RECT *a, 
     if (InterlockedExchange(&g_dumpRequest, 0)) {
         for (int k = 0; k < K_COUNT; k++) g_dumpPending[k] = 1;
         Log("d3d: F3 - dumping the textures of the next draw of each water pass");
+    }
+    if (InterlockedExchange(&g_bbPending, 0)) {     // the finished frame of the post-pass dump (for checking a re-implementation)
+        IDirect3DSurface9 *bb = NULL;
+        if (SUCCEEDED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) DumpSurface(d, bb, "backbuffer", 0, -1);
     }
     return g_Present(d, a, b, w, r);
 }
