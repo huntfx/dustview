@@ -699,7 +699,10 @@ def load_water_ramp(material):
 # per channel (samp_ColoremapR 16 x 1 L8 for red; samp_ColoremapGB 16 x 16 A8L8: L by green, A by blue), bilinear.
 # Bloom (fxcache 136 at quarter resolution): (scene - f4_Treshold) x f4_BloomBooster.x, kept >= 0, then blurred;
 # fitted against the dumped bloom: Gaussian sigma 5 % of the screen width, x 1.24 (mean error 0.85 levels).
-# The curves come from the level files: the level's NN.rdp names three curve files (u32 keys at +568 / +572 / +576,
+# The curves come from the level files: the level's NN.mdf lists its render settings (MDF_ magic at +20, u32 keys at +32, +44, +56 ...;
+# entry 0 is live at the start; the level script's RenderParam effect (index, on/off) switches entries: Story 3
+# 1 = 03_Tsunami, 2 = Volcan; Story 9 starts on 09_2 (Danger) and switches to 2 = 09_3 15 s after all four villages
+# are built, back to 0 while fewer stand). That .rdp names three curve files (u32 keys at +568 / +572 / +576,
 # R, G, B) in its Wor_ archive; they are used when bit 0x400 of the u32 at +792 is set, otherwise the common curves
 # (R/G/B.crv in Wor_F100386F, the ones _CommonRenderParams.rdp names). A .crv holds keys from +68, 5 words each
 # (x, y, start slope, end slope of the segment starting at the key, flags); u32 at +52 = number of key words. The
@@ -734,11 +737,12 @@ def _crv_table(data):
     return tuple(out)
 
 
-def post_curves(level=None):
-    """(R, G, B) 16-entry grading tables of a story level (1-13), read from its NN.rdp and .crv files; the
-    common curves for levels whose .rdp does not switch its own on (or None / unknown levels)."""
-    if level in _POST_CURVES:
-        return _POST_CURVES[level]
+def post_curves(level=None, index=0):
+    """(R, G, B) 16-entry grading tables of a story level (1-13), read from the .rdp at entry `index` of its NN.mdf
+    (0 = the one live at the start) and its .crv files; the common curves where that .rdp does not switch its own on
+    (or None / unknown levels / no such entry)."""
+    if (level, index) in _POST_CURVES:
+        return _POST_CURVES[(level, index)]
     out = None
     try:
         import glob, struct
@@ -749,10 +753,14 @@ def post_curves(level=None):
             for wor in glob.glob(os.path.join(binpc, 'Wor_*.lin.bf')):
                 ix = bf.read_index(wor)
                 names = [e['name'] for e in ix]
-                if '%02d.wor' % level not in names or '%02d.rdp' % level not in names:
+                if '%02d.wor' % level not in names or '%02d.mdf' % level not in names:
                     continue
-                rdp = bf.read_entry(wor, '%02d.rdp' % level)
                 byk = {e['key']: e['name'] for e in ix}
+                mdf = bf.read_entry(wor, '%02d.mdf' % level)
+                o = 32 + 12 * index
+                if o + 4 > len(mdf) or struct.unpack_from('<I', mdf, o)[0] not in byk:
+                    break
+                rdp = bf.read_entry(wor, byk[struct.unpack_from('<I', mdf, o)[0]])
                 ks = [struct.unpack_from('<I', rdp, o)[0] for o in (568, 572, 576)]
                 if struct.unpack_from('<I', rdp, 792)[0] & 0x400 and all(k in byk for k in ks):
                     out = tuple(_crv_table(bf.read_entry(wor, byk[k])) for k in ks)
@@ -762,7 +770,7 @@ def post_curves(level=None):
                         for n in ('R.crv', 'G.crv', 'B.crv'))
     except Exception:
         out = POST_CURVES_FALLBACK
-    _POST_CURVES[level] = out
+    _POST_CURVES[(level, index)] = out
     return out
 
 
