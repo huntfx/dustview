@@ -1223,9 +1223,15 @@ class ModelSource(Source):
         return Frame(t, state_to_grid(G, self.extra), self.params, self.sources, self.name)
 
     def status(self):
-        rate = len(self.times) / max(self.times[-1] - self.times[0], 1e-6) if len(self.times) > 1 else 0
-        state = 'paused' if self.paused else '%.1f ticks/s (%s, T: speed)' % (
-            rate, '%dx game speed' % self.speed if self.speed else 'as fast as possible')
+        rate = self.ticks_per_second()
+        actual = rate / self.GAME_RATE
+        if not self.speed:
+            what = 'as fast as possible = %.1fx game speed' % actual
+        elif rate and actual < self.speed * 0.9:     # the CPU cannot keep up with the speed asked for
+            what = '%.1fx game speed, %dx asked: CPU-bound' % (actual, self.speed)
+        else:
+            what = '%dx game speed' % self.speed
+        state = 'paused' if self.paused else '%.1f ticks/s (%s, T: speed)' % (rate, what)
         extra = ''
         if self.schedule is not None:
             sch = self.schedule
@@ -2081,13 +2087,34 @@ def draw_text(img, xy, text, colour):
 
 
 # ---------------------------------------------------------------- window
-def _numba_threads(env, default):
+def _cores():
+    """Logical cores numba may use (NUMBA_NUM_THREADS, by default the CPU's logical core count)."""
+    try:
+        import numba
+        return numba.config.NUMBA_NUM_THREADS
+    except Exception:
+        return os.cpu_count() or 4
+
+
+def thread_counts(fast):
+    """numba workers for the drawing and reading threads, from the CPU's logical core count (n). The model
+    thread keeps all n. At 1x the model keeps up with a quarter of the CPU, so the drawing gets 3/4 of the
+    cores; at 2x / 4x / flat out (fast) the drawing gets n/4, leaving the rest to the model (Map 1 on 16
+    cores, 4x: drawing on 12 -> model ~30 ticks/s, 25 frames/s; on 4 -> ~42 ticks/s, ~18 frames/s;
+    docs/dustview-performance.md). DUSTVIEW_DRAW_THREADS / DUSTVIEW_READ_THREADS override."""
+    n = _cores()
+    draw = max(2, n // 4) if fast else max(2, n * 3 // 4)
+    read = max(1, n // 4)
+    return (int(os.environ.get('DUSTVIEW_DRAW_THREADS', draw)), int(os.environ.get('DUSTVIEW_READ_THREADS', read)))
+
+
+def _numba_threads(count):
     """Cap numba's worker threads for the calling thread (numba.set_num_threads is per thread). With the OpenMP
     layer every thread that calls a parallel kernel gets its own team, so the model, drawing and reading threads
     together ran ~48 workers on 16 cores; docs/dustview-performance.md."""
     try:
         import numba
-        numba.set_num_threads(max(1, min(int(os.environ.get(env, default)), numba.config.NUMBA_NUM_THREADS)))
+        numba.set_num_threads(max(1, min(int(count), numba.config.NUMBA_NUM_THREADS)))
     except Exception:
         pass
 
@@ -2699,14 +2726,21 @@ class App:
             self.src.paused = True
             self.src.step_req += n
 
+    def model_fast(self):
+        """True while the model is asked to run faster than the game (2x, 4x, as fast as possible)."""
+        src = self.src
+        return isinstance(src, ModelSource) and src.speed != 1 and not getattr(src, 'paused', False)
+
     def flow_rate(self):
         """How fast the flow texture's clock runs: 0 while the game or the model is paused (the game's
-        own water texture stops too), the model's speed (measured when flat out), 1 for the live game."""
+        own water texture stops too), the model's measured speed (capped at the speed asked for, so the texture
+        does not run ahead when the CPU cannot keep up), 1 for the live game."""
         src = self.src
         if self.frame is None or getattr(src, 'paused', False):
             return 0.0
         if isinstance(src, ModelSource):
-            return float(src.speed) if src.speed else src.ticks_per_second() / ModelSource.GAME_RATE
+            actual = src.ticks_per_second() / ModelSource.GAME_RATE   # the rate reached, not the one asked
+            return min(float(src.speed), actual) if src.speed and actual else (float(src.speed) or actual)
         return 1.0 if isinstance(src, (LiveGame, CompareSource)) else 0.0
 
     def take_over(self):
@@ -3058,7 +3092,7 @@ class App:
 
     def _read_loop(self):
         """Frame-reading thread (DUSTVIEW_READER=thread): App._read_once every 3 ms."""
-        _numba_threads('DUSTVIEW_READ_THREADS', 4)
+        _numba_threads(thread_counts(False)[1])
         while True:
             self._read_once()
             time.sleep(0.003)
@@ -3069,12 +3103,16 @@ class App:
         so it always draws the newest state. The heavy parts are numba kernels that release the GIL
         (nogil=True) and PIL calls, so the Tk thread stays free for input meanwhile."""
         import traceback
-        _numba_threads('DUSTVIEW_DRAW_THREADS', 12)
+        threads = None
         while True:
             self._render_req.wait()
             self._render_req.clear()
             if self.frame is None:
                 continue
+            want = thread_counts(self.model_fast())[0]   # fewer cores while the model runs faster than 1x
+            if want != threads:
+                _numba_threads(want)
+                threads = want
             if self.prof is not None:
                 self.prof.start()
             try:
@@ -3469,6 +3507,7 @@ def main():
                     help="with --model: which totems have villages / repel songs: none (default, the level as shipped), from the player's save of this level (auto), or a given save")
     ap.add_argument('--profile', metavar='LOG', help='write per-stage frame timings to LOG every 5 s (FrameProfiler)')
     ap.add_argument('--profile-pan', action='store_true', help='with --profile: keep panning a 3x zoomed view, as a drag would')
+    ap.add_argument('--speed', type=int, choices=(0, 1, 2, 4), help='with --model: start at this model speed (0 = as fast as possible)')
     ap.add_argument('--quit-after', type=float, metavar='S', help='close the window after S seconds (for timing runs)')
     a = ap.parse_args()
     root = tk.Tk()
@@ -3476,6 +3515,8 @@ def main():
     vil = level_schedule.parse_villages(a.villages) if a.villages else None
     if a.model:
         src = model_from_map(a.model, vil, a.progress)
+        if a.speed is not None:
+            src.speed = a.speed
     else:
         try:
             src = LiveGame()
