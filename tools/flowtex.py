@@ -642,6 +642,10 @@ WATER_RIPPLE_U = 0.15      # how far the ripples shift the ramp's u per unit of 
                             # of the water brightened in one step with one u per cell, <= 20 % from 0.12 on)
 WATER_CLOUD = 0.58          # the cloud-shadow term subtracted from the ramp's u (samp_SunCloudsWater . c65), as its
                             # average: 0.586 on Story 4, 0.569 on Story 10 (F3 dumps of the cloud texture x the logged c65)
+WATER_TILT = (0.35, 0.35)   # the game's water normal leans this much towards +x / +y (world = column / row) before
+                            # N . sun and the cubemap reflection: shader 117 builds N = normalize(t, 1) with
+                            # t = ((ripple * 2 - 1) * 2 - 1) * 0.125 + 0.5 + 2 * normal map .zw - 1, and the packed ripple
+                            # texture (s9) averages 0.447, the normal map 0.5 (Story 4 F3 dump, 2026-12-11): t ~ (0.35, 0.35)
 WATER_OVERRIDE = None       # View tab: None = the level's own material, 0-4 = that material
 _WATER_MAT_CACHE = {}
 
@@ -695,15 +699,78 @@ def load_water_ramp(material):
 # per channel (samp_ColoremapR 16 x 1 L8 for red; samp_ColoremapGB 16 x 16 A8L8: L by green, A by blue), bilinear.
 # Bloom (fxcache 136 at quarter resolution): (scene - f4_Treshold) x f4_BloomBooster.x, kept >= 0, then blurred;
 # fitted against the dumped bloom: Gaussian sigma 5 % of the screen width, x 1.24 (mean error 0.85 levels).
-POST_CURVES = (   # 16 entries per channel, 0..255, as the game uploaded them on Story 2 (dynamic textures)
+# The curves come from the level files: the level's NN.rdp names three curve files (u32 keys at +568 / +572 / +576,
+# R, G, B) in its Wor_ archive; they are used when bit 0x400 of the u32 at +792 is set, otherwise the common curves
+# (R/G/B.crv in Wor_F100386F, the ones _CommonRenderParams.rdp names). A .crv holds keys from +68, 5 words each
+# (x, y, start slope, end slope of the segment starting at the key, flags); u32 at +52 = number of key words. The
+# table entry i = the cubic Hermite through the keys at x = i / 15, x 255, rounded. Checked exactly (every entry)
+# against the tables uploaded on Story 1, 2, 4, 5 and 12 (F3 dumps 2026-12-11).
+POST_CURVES_FALLBACK = (   # the common curves' tables, if the level files cannot be read
     (0, 13, 29, 47, 68, 90, 113, 136, 157, 178, 196, 212, 226, 238, 248, 255),
     (0, 10, 24, 40, 60, 81, 104, 128, 151, 173, 194, 213, 229, 241, 250, 255),
     (0, 13, 27, 42, 59, 76, 94, 112, 131, 150, 168, 187, 205, 222, 239, 255))
+COMMON_RENDER_BF = 'Wor_F100386F.lin.bf'
+_POST_CURVES = {}
+
+
+def _crv_table(data):
+    """16-entry table (0..255) of one .crv file, as the game builds it."""
+    import struct
+    nw = struct.unpack_from('<I', data, 52)[0]
+    ks = [struct.unpack_from('<4f', data, 68 + 20 * i) for i in range(nw // 5)]
+    out = []
+    for e in range(16):
+        x = e / 15.0
+        i = 0
+        while i < len(ks) - 2 and x > ks[i + 1][0]:
+            i += 1
+        x0, y0, m0, m1 = ks[i]
+        x1, y1 = ks[i + 1][:2]
+        h = x1 - x0
+        t = (x - x0) / h if h > 0 else 0.0
+        y = ((2 * t ** 3 - 3 * t ** 2 + 1) * y0 + (t ** 3 - 2 * t ** 2 + t) * h * m0 +
+             (-2 * t ** 3 + 3 * t ** 2) * y1 + (t ** 3 - t ** 2) * h * m1)
+        out.append(int(min(255, max(0, round(y * 255)))))
+    return tuple(out)
+
+
+def post_curves(level=None):
+    """(R, G, B) 16-entry grading tables of a story level (1-13), read from its NN.rdp and .crv files; the
+    common curves for levels whose .rdp does not switch its own on (or None / unknown levels)."""
+    if level in _POST_CURVES:
+        return _POST_CURVES[level]
+    out = None
+    try:
+        import glob, struct
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import bf
+        binpc = os.path.dirname(TEX_BF)
+        if level is not None:
+            for wor in glob.glob(os.path.join(binpc, 'Wor_*.lin.bf')):
+                ix = bf.read_index(wor)
+                names = [e['name'] for e in ix]
+                if '%02d.wor' % level not in names or '%02d.rdp' % level not in names:
+                    continue
+                rdp = bf.read_entry(wor, '%02d.rdp' % level)
+                byk = {e['key']: e['name'] for e in ix}
+                ks = [struct.unpack_from('<I', rdp, o)[0] for o in (568, 572, 576)]
+                if struct.unpack_from('<I', rdp, 792)[0] & 0x400 and all(k in byk for k in ks):
+                    out = tuple(_crv_table(bf.read_entry(wor, byk[k])) for k in ks)
+                break
+        if out is None:
+            out = tuple(_crv_table(bf.read_entry(os.path.join(binpc, COMMON_RENDER_BF), n))
+                        for n in ('R.crv', 'G.crv', 'B.crv'))
+    except Exception:
+        out = POST_CURVES_FALLBACK
+    _POST_CURVES[level] = out
+    return out
+
+
 POST_THRESHOLD = (0.33, 0.35, 0.36)   # f4_Treshold (logged c2)
 POST_BOOST = 1.39                     # f4_BloomBooster.x (logged c7)
 POST_BLOOM_SIGMA = 0.05               # blur, fraction of the image width (fitted: 16 px of the 320 px bloom target)
 POST_BLOOM_GAIN = 1.24                # fitted with that blur
-_POST_LUT = None
+_POST_LUT = {}
 
 
 @numba.njit(parallel=True, nogil=True, fastmath=True, cache=True)
@@ -773,15 +840,15 @@ def _post_apply(img, bloom, q, lut, out):
                 out[y, x, c] = lut[c, v]
 
 
-def post_grade(img):
+def post_grade(img, level=None):
     """The game's final composite on a finished RGB uint8 image (H, W, 3): bloom from the image itself, added,
-    then the colour curves. Returns a new uint8 image."""
-    global _POST_LUT
-    if _POST_LUT is None:
+    then the colour curves of the story level (post_curves: from the level files). Returns a new uint8 image."""
+    key = level
+    if key not in _POST_LUT:
         x = np.clip(np.arange(256) / 255.0 * 16 - 0.5, 0, 15)
         i = np.floor(x).astype(int); j = np.minimum(i + 1, 15); f = x - i
-        _POST_LUT = np.ascontiguousarray(np.stack([np.round(np.array(c, float)[i] * (1 - f) + np.array(c, float)[j] * f)
-                                                   for c in POST_CURVES]).astype(np.uint8))
+        _POST_LUT[key] = np.ascontiguousarray(np.stack([np.round(np.array(c, float)[i] * (1 - f) + np.array(c, float)[j] * f)
+                                                        for c in post_curves(key)]).astype(np.uint8))
     img = np.ascontiguousarray(img)
     q = 4                                                      # quarter resolution, as the game
     if img.shape[0] < q or img.shape[1] < q:
@@ -791,13 +858,14 @@ def post_grade(img):
     r = max(0, int(round((np.sqrt(4 * sigma * sigma + 1) - 1) / 2)))
     bloom = _post_blur(bright, r, 3) * np.float32(POST_BLOOM_GAIN * 255) if r else bright * np.float32(POST_BLOOM_GAIN * 255)
     out = np.empty_like(img)
-    _post_apply(img, np.ascontiguousarray(bloom, np.float32), q, _POST_LUT, out)
+    _post_apply(img, np.ascontiguousarray(bloom, np.float32), q, _POST_LUT[key], out)
     return out
 
 
 def water_sky_colour():
-    """Reflection of the sky cubemap (skyBox_good_orient, all five water materials) for flat water seen by
-    the game's camera: the cube averaged over every heading at WATER_SKY_ELEVATION, as RGB float32 0..1
+    """Reflection of the sky cubemap (skyBox_good_orient, all five water materials) for water with the game's
+    normal tilt (WATER_TILT) seen by the game's camera looking WATER_SKY_ELEVATION below the horizontal: the
+    reflected ray averaged over every camera heading, as RGB float32 0..1
     (or zeros without the game files). Direct3D cube face rules, world vector used as is (z up), as shader 117."""
     key = 'sky'
     if key not in _TEX_CACHE:
@@ -810,8 +878,10 @@ def water_sky_colour():
             e = np.radians(WATER_SKY_ELEVATION)
             acc = np.zeros(3, np.float32)
             az = np.radians(np.arange(0, 360, 2.0))
+            nv = np.array([WATER_TILT[0], WATER_TILT[1], 1.0]); nv /= np.linalg.norm(nv)
             for a in az:
-                x, y, z = np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)
+                d = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), -np.sin(e)])
+                x, y, z = d - 2 * (d @ nv) * nv
                 ax = np.argmax(np.abs([x, y, z]))
                 if ax == 0:
                     f, ma, sc, tc = (0, x, -z, -y) if x > 0 else (1, -x, z, -y)
@@ -937,7 +1007,8 @@ class FlowLayer:
         viewfast.natural_layers(fr.ground, fr.soft, fr.water, fr.lava, fr.sediment, fr.temperature,
                                 lava_xs, lava_cs, gxa, gya, sfa, oa, aa, False,   # lava is drawn on the ramp below
                                 wramp, wsky, np.asarray(light, np.float32), np.float32(WATER_VIEW_K),
-                                np.asarray(WATER_SEDIMENT_COLOR, np.float32), np.float32(WATER_CLOUD), use_ramp, wuv)
+                                np.asarray(WATER_SEDIMENT_COLOR, np.float32), np.float32(WATER_CLOUD), use_ramp, wuv,
+                                (np.float32(WATER_TILT[0]), np.float32(WATER_TILT[1])))
         use_grass = bool(SHOW_VEGETATION and fr.grid is not None and fr.grid.shape[0] > 6 and fr.grid[6].any())
         if use_grass and getattr(self, '_gkey', None) is not fr.grid:      # once per simulation frame
             self._gco = viewfast.grass_color_opacity(fr.grid[6])   # the game's grass ground layer (shaders 113 + 96;

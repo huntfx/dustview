@@ -115,7 +115,7 @@ def render_natural(ground, soft, water, lava, sed, temp, light, lava_xs, lava_cs
 
 @numba.njit(parallel=True, nogil=True, cache=True)
 def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_out, gy_out, s_out, o_out, a_out,
-                   lava_colour, wramp, wsky, light, view_k, sed_colour, cloud, use_ramp, wuv_out):
+                   lava_colour, wramp, wsky, light, view_k, sed_colour, cloud, use_ramp, wuv_out, tilt=(0.0, 0.0)):
     """The parts of render_natural, per cell, for the textured terrain (flowtex.shade_textured): surface
     gradient (gx, gy as np.gradient of ground + water + lava), sand fraction s = soft / 1.5 clamped, and the
     water + lava layer over the ground as one colour o (n, n, 3) and opacity a: render_natural's
@@ -158,8 +158,8 @@ def natural_layers(ground, soft, water, lava, sed, temp, lava_xs, lava_cs, gx_ou
             if d > 0 and use_ramp:
                 t = d * view_k
                 v = 1.0 - (t * 0.025 - 0.01)
-                px = -gx / 1.5
-                py = -gy / 1.5
+                px = -gx / 1.5 + tilt[0]                    # + the game's fixed normal tilt (flowtex.WATER_TILT)
+                py = -gy / 1.5 + tilt[1]
                 ndl = (px * light[0] + py * light[1] + light[2]) / np.sqrt(px * px + py * py + 1.0)
                 u = 0.5 * min(max(ndl, 0.0), 1.0) - cloud + 0.75
                 xf = min(max(u * nc - 0.5, 0.0), nc - 1.0)

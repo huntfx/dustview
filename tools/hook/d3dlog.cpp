@@ -24,6 +24,8 @@
 //   GetRenderTargetData).
 // The final composite (kind "post": shaders with samp_ColoremapR, colour grading) logs c0-c31, its sampler states and
 // sRGB states; with F3 its textures are dumped and the back buffer at the next Present (dustdump_backbuffer_s0.bin).
+// The fog pass (kind "fog": fxcache 73, g_WaterZBufferFog) logs c44-c51 (attenuation, colour, ViewI, ...) and its
+// blend states; F3 dumps its textures.
 // Shader 117 (the final water pass, kind "water") also logs, at each full log: its camera matrix c50-c52
 //   (ViewI), the cloud constants c65-c66, the vertex-shader constants c20-c36 last set (VS_DustConst:
 //   g_mWorld, ..., f4_sunDir c33) and the address modes of samplers 3 (water ramp) and 8 (cubemap).
@@ -73,8 +75,8 @@ static IDirect3DPixelShader9 *g_curPS;
 static DWORD g_frame;
 
 // water pass kinds, recognised by names in the shader's constant table
-enum { K_NONE = 0, K_UVSCROLL, K_WATER, K_FOAMPACK, K_PARAMS, K_OTHERWATER, K_CONVERT, K_TERRAIN, K_LAVA, K_FLOWWRITER, K_POST, K_COUNT };
-static const char *kKindName[K_COUNT] = { "none", "uvscroll", "water", "foampack", "params", "otherwater", "convert", "terrain", "lava", "flowwriter", "post" };
+enum { K_NONE = 0, K_UVSCROLL, K_WATER, K_FOAMPACK, K_PARAMS, K_OTHERWATER, K_CONVERT, K_TERRAIN, K_LAVA, K_FLOWWRITER, K_POST, K_FOG, K_COUNT };
+static const char *kKindName[K_COUNT] = { "none", "uvscroll", "water", "foampack", "params", "otherwater", "convert", "terrain", "lava", "flowwriter", "post", "fog" };
 struct ShaderKind { IDirect3DPixelShader9 *ps; int kind; };
 static ShaderKind g_kinds[512];
 static int g_nkinds;
@@ -100,6 +102,7 @@ static int Classify(IDirect3DPixelShader9 *ps) {
         if (buf && SUCCEEDED(ps->GetFunction(buf, &n))) {
             UINT m = n < 4096 ? n : 4096;
             if (Has(buf, m, "samp_ColoremapR")) kind = K_POST;                  // fxcache 137 / 151 / 184 / 248 / 252 / 255: final composite with colour grading
+            else if (Has(buf, m, "g_WaterZBufferFog")) kind = K_FOG;                // fxcache 73: fog over the scene (height x distance)
             else if (Has(buf, m, "g_SamplerLava")) kind = K_LAVA;                   // fxcache 97 / 299 / 364: terrain with lava
             else if (Has(buf, m, "af4_TerrainRampUV")) kind = K_TERRAIN;            // fxcache 96: sand / rock terrain
             else if (Has(buf, m, "samp_MatWeigthTex")) kind = K_CONVERT;          // fxcache 105 / 343: builds WaterParams
@@ -288,6 +291,14 @@ static void OnDraw(IDirect3DDevice9 *dev) {
             DWORD wsrgb = 0; dev->GetRenderState(D3DRS_SRGBWRITEENABLE, &wsrgb);
             Log("d3d:    srgb write %u, render target %p", wsrgb, g_rt0);
             if (dump) g_bbPending = 1;
+        }
+        if (kind == K_FOG) {                          // fog: c44 f4_AttenuationDH, c45 f4_Color, c47-c49 f44_ViewI, c50 ProjWidthHeight, c51 ViewPos
+            for (int r = 44; r <= 51; r++)
+                Log("d3d:    c%d %12.6f %12.6f %12.6f %12.6f", r, g_psConst[r][0], g_psConst[r][1], g_psConst[r][2], g_psConst[r][3]);
+            DWORD ab = 0, sb = 0, db = 0, op = 0;
+            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab); dev->GetRenderState(D3DRS_SRCBLEND, &sb);
+            dev->GetRenderState(D3DRS_DESTBLEND, &db); dev->GetRenderState(D3DRS_BLENDOP, &op);
+            Log("d3d:    blend enable %u src %u dest %u op %u (5 srcalpha, 6 invsrcalpha), render target %p", ab, sb, db, op, g_rt0);
         }
         if (kind == K_WATER) {
             for (int r = 50; r <= 52; r++)

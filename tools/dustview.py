@@ -3488,7 +3488,7 @@ class App:
                                           LIGHT, _LAVA_XS, _LAVA_CS, water_tex=self.flow_on)
             if self.post_grade:                      # the game's final composite: bloom + colour curves
                 import flowtex
-                hi = flowtex.post_grade(hi)
+                hi = flowtex.post_grade(hi, self.flow.level)     # the level's own curves where dumped
             img = Image.fromarray(np.ascontiguousarray(self.orient(hi)), 'RGB')
             self.flow_drawn = time.time()
         elif self.flow_on and self.view == 'natural':
