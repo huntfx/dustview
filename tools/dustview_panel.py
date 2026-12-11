@@ -104,7 +104,8 @@ class ControlPanel:
         dustview = sys.modules['__main__'] if hasattr(sys.modules['__main__'], 'VEGETATION_STEP') else __import__('dustview')
         box = self._section('Simulation', tab_model)
         self.step_vars = {}
-        for attr, label, choices in (('FLUID_STEP', 'Water / lava / sand', ('off', 'game', 'model')),
+        gpu_why = dustview.gpu_status()          # '' when the GPU water step can run
+        for attr, label, choices in (('FLUID_STEP', 'Water / lava / sand', ('off', 'game', 'model', 'gpu')),
                                      ('SOURCE_STEP', 'Sources / repels', ('off', 'game', 'model')),
                                      ('WAVE_STEP', 'Waves / tide', ('off', 'model')),
                                      ('TERRAFORM_STEP', 'Terraforming', ('off', 'game', 'model')),
@@ -112,14 +113,22 @@ class ControlPanel:
             row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
             ttk.Label(row, text=label, width=17).pack(side='left')
             var = self.step_vars[attr] = tk.StringVar(value=getattr(dustview, attr))
+            names = {'off': 'Disabled', 'game': 'Game', 'model': 'Model', 'gpu': 'GPU'}
+            if attr == 'FLUID_STEP':
+                names['model'] = 'CPU'
             for val in choices:
-                self._radio(row, {'off': 'Disabled', 'game': 'Game', 'model': 'Model'}[val], var, val,
-                            lambda a=attr, v=var: (setattr(dustview, a, v.get()), app.step_changed(a))).pack(side='left', padx=(4, 0))
+                rb = self._radio(row, names[val], var, val,
+                                 lambda a=attr, v=var: (setattr(dustview, a, v.get()), app.step_changed(a)))
+                if val == 'gpu' and gpu_why:
+                    rb.state(['disabled'])
+                rb.pack(side='left', padx=(4, 0))
         ttk.Label(box, text="Game = the game's own simulation code, run in a helper program (matches the game "
                             "exactly). Model = DustView's re-implementation. Compare mode (C) follows the Water / lava / "
                             "sand and Vegetation / fire choices too (changing one re-syncs it): Game there shows only what "
                             "happens outside the simulation step, Model also shows where DustView's step drifts from the "
-                            "game's. Water, lava and sand are one step in "
+                            "game's. Water / lava / sand: CPU and GPU are both DustView's model; GPU runs it on the "
+                            "graphics card (same rules, tiny rounding differences that grow over time; "
+                            + ("greyed out: " + gpu_why if gpu_why else "needs an NVIDIA card") + "). Water, lava and sand are one step in "
                             "the game, so they share one choice. Sources / repels = springs, lava vents, drains "
                             "and village repels. Waves / tide = the level script's edge waves and sea level "
                             "(Disabled keeps the current level). Terraforming = the script's TerraForming "

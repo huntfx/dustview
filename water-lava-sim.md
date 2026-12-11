@@ -71,6 +71,8 @@ Directions: Left = x−1, Right = x+1, **Up = y+1, Down = y−1** (found by matc
     - Any lava → it becomes (or stays) lava with **depth = lava only** (the water boils away) and **temperature = lava heat / (lava + water)**. Water entering lava therefore cools it as if mixed in at 0°.
     - **Exception (found live 2026-11-13 against the DLL):** if that mixed temperature is **≤ `WaterTemperatureMax` (12.5)**, the lava hardens at once: the terrain rises by the lava volume and the cell stays **water** (own + incoming water). Typical at a lava front running into shallow water. Before this rule `dustsim` turned ~230 such cells per tick into cold lava; after it, Python and DLL differ in 4–5 fluid cells per tick on a busy Map 4 frame.
 
+On a GPU (2026-12-11, [../tools/dustsim_gpu.py](../tools/dustsim_gpu.py)): items 1–10 are independent per cell. Item 11 is not, because a cell's mixing depends on the new state of the cell below it (row y − 1). That dependency stays inside one column, so the columns can run in parallel and each walks its rows in order. Same results as the CPU step up to rounding (fused multiply-adds), checked with [../tools/check_gpu.py](../tools/check_gpu.py).
+
 Border: the outermost processed ring (row/column 32 and 479) is overwritten with the map's border values every step, and the 32 cells outside it are never touched. See [Border](#border).
 
 ## Water (evidence)

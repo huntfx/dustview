@@ -42,6 +42,9 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
   T  model speed: 1x the game's 31 ticks/s (default), 2x, 4x, as fast as possible (the level script's
      clock runs per tick, so tides and events speed up with it). The model step is compiled with numba
      (tools/dustsim_nb.py, bit-identical to dustsim.step_numpy): a tick takes ~7-11 ms.
+     Model tab Water / lava / sand: GPU runs the same step as CUDA kernels (tools/dustsim_gpu.py; NVIDIA
+     card, `pip install "numba-cuda[cu12]"` into the venv, else greyed out; not bit-exact, not faster yet
+     because the grid is copied to the card and back every tick). Start option --fluid off|game|model|gpu.
   Click a totem (model mode) to build / remove its village. Villages count for the level script;
      repulsion comes from the village's learned songs (repel water: radius 26, repel lava: 23.33), not
      from the totem; a village keeps the songs it has in the save / live game. Totems: gold = village. A level started with
@@ -1146,7 +1149,7 @@ class ModelSource(Source):
         else:
             ex = getattr(self, 'extra', None)    # plants as they are now: types 9 / 10 block erosion and slumping
             G = dustsim.tick(dict(self.G, plants=ex[6] if ex is not None and len(ex) > 6 else None), self.P, (), (),
-                             step_fn=self._game_step if fluid == 'game' and not self.helper_failed else None)
+                             step_fn=self._game_step if fluid == 'game' and not self.helper_failed else fluid_step_fn(fluid))
         if mods == 'game' and not (self.mods_failed or self.helper_failed):
             self._game_modifiers(G, srcs, reps)
         elif mods != 'off':
@@ -1648,7 +1651,7 @@ class CompareSource(Source):
 
     def steps(self):
         """(water / lava / sand, vegetation) as compare mode runs them: 'game' / 'model' / 'off'."""
-        fluid = 'game' if FLUID_STEP == 'game' and not self.helper_failed else 'model'
+        fluid = 'game' if FLUID_STEP == 'game' and not self.helper_failed else 'gpu' if FLUID_STEP == 'gpu' else 'model'
         plants = 'off' if VEGETATION_STEP == 'off' or (VEGETATION_STEP == 'game' and self.helper_failed) else VEGETATION_STEP
         return fluid, plants
 
@@ -1718,7 +1721,7 @@ class CompareSource(Source):
             fluid = self.steps()[0]                   # the Model tab's choice: the game's DLL step or the model's
             G_before = G                              # the vegetation step reads this (game job order, ModelSource._loop)
             G = dustsim.tick(dict(G, plants=gg[6] if gg is not None and len(gg) > 6 else None), self.P, srcs, reps,
-                             step_fn=self._game_step if fluid == 'game' else None)
+                             step_fn=self._game_step if fluid == 'game' else fluid_step_fn(fluid))
             ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)
                 dustsim.apply_modifiers(G, ground, self.P)
@@ -2008,7 +2011,8 @@ LAVA_BRUSH_DEFAULT = 37.5                        # the brush stands in for the l
 BRUSH_MIN, BRUSH_MAX = 1, 40
 # Model mode, chosen on the Model tab. Water, lava and sand are one step in the game, so they share one choice.
 FLUID_STEP = 'model'          # the step: 'off' (no flow), 'game' (the game's own DLL step via the simstep
-                              # helper), 'model' (dustsim, our re-implementation)
+                              # helper), 'model' (dustsim, our re-implementation, compiled for the CPU), 'gpu' (the
+                              # same rules as CUDA kernels, tools/dustsim_gpu.py; not bit-exact, needs numba-cuda)
 SOURCE_STEP = 'model'         # the modifier pass (springs, vents, drains, village repels): 'off' | 'game' (the
                               # game's modifier code in the same helper) | 'model' (dustsim's copies)
 WAVE_STEP = 'model'           # waves and tide at the map edge from the level script: 'off' | 'model'
@@ -2016,7 +2020,25 @@ TERRAFORM_STEP = 'game'       # the level script's TerraForming brushes: 'off' |
                               # the helper, exact) | 'model' (terraform.apply_brush, approximate sampling)
 VEGETATION_STEP = 'model'     # 'off' | 'game' (the game's own vegetation / fire step via the helper) | 'model'
                               # (ganja_step / ganja_step_nb, our re-implementation, exact against the DLL)
-STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model'}
+STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model', 'gpu': 'model on the GPU'}
+
+
+def gpu_status():
+    """'' if the GPU water step can run, else why not (numba-cuda missing, no CUDA GPU)."""
+    try:
+        import dustsim_gpu
+    except Exception as e:
+        return 'dustsim_gpu failed to load: %s' % e
+    return '' if dustsim_gpu.available() else dustsim_gpu.why()
+
+
+def fluid_step_fn(fluid):
+    """step_fn for dustsim.tick for the Model tab's water step choice: dustsim_gpu.step for 'gpu', else None
+    (dustsim.step, the CPU model). No fallback: the panel only offers GPU when gpu_status() is ''."""
+    if fluid != 'gpu':
+        return None
+    import dustsim_gpu
+    return dustsim_gpu.step
 
 
 def remove_water(G):
@@ -3852,9 +3874,16 @@ def main():
                     help="with --model: which totems have villages / repel songs: none (default, the level as shipped), from the player's save of this level (auto), or a given save")
     ap.add_argument('--profile', metavar='LOG', help='write per-stage frame timings to LOG every 5 s (FrameProfiler)')
     ap.add_argument('--profile-pan', action='store_true', help='with --profile: keep panning a 3x zoomed view, as a drag would')
+    ap.add_argument('--fluid', choices=('off', 'game', 'model', 'gpu'),
+                    help="water / lava / sand step at start (Model tab): model = CPU, gpu = CUDA (dustsim_gpu)")
     ap.add_argument('--speed', type=int, choices=(0, 1, 2, 4), help='with --model: start at this model speed (0 = as fast as possible)')
     ap.add_argument('--quit-after', type=float, metavar='S', help='close the window after S seconds (for timing runs)')
     a = ap.parse_args()
+    if a.fluid:
+        if a.fluid == 'gpu' and gpu_status():
+            sys.exit('--fluid gpu: ' + gpu_status())
+        global FLUID_STEP
+        FLUID_STEP = a.fluid
     root = tk.Tk()
     import level_schedule
     vil = level_schedule.parse_villages(a.villages) if a.villages else None
