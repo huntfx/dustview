@@ -54,6 +54,10 @@ CRACK_FIELDS = ('length', 'direction', 'width', 'bottom_width', 'noise_width', '
                 'zigzag_amplitude', 'zigzag_min', 'zigzag_max')
 
 
+# SpawnAnimal entity types (findings/villages-villagers-creatures.md "Creatures")
+SPAWN_SPECIES = {'10040001': 'planter (Creature_A)', '10040008': 'destroyer (Creature_H)'}
+
+
 def u32(u, o): return struct.unpack_from('>I', u, o)[0]
 def i32(u, o): return struct.unpack_from('>i', u, o)[0]
 def f32(u, o): return struct.unpack_from('>f', u, o)[0]
@@ -559,6 +563,11 @@ def effect(u, a, b):
         d.update(water_quantity=f32(u, q + 12), water_sediment_quantity=f32(u, q + 16), water_temperature=f32(u, q + 20))
     elif name == 'RenderParam' and b - q >= 20:        # index into the level's NN.mdf render-settings list, 1 = on / 0 = off
         d.update(index=u32(u, q + 12), on=u32(u, q + 16))
+    elif name == 'SpawnAnimal' and b - q >= 12 + 12:   # col, row, u32 n, n UTF-16 chars = entity type as hex text, u32 count
+        col, row, n = struct.unpack_from('>3I', u, q + 12)
+        r = q + 24 + 2 * n + (2 * n) % 4
+        if r + 4 <= b:
+            d.update(col=col, row=row, species=u[q + 24:q + 24 + 2 * n].decode('utf-16-le', 'replace'), count=u32(u, r))
     elif name in ('Season', 'RepelTrigger') and b - q >= 16:
         d.update(season=u32(u, q + 12)) if name == 'Season' else d.update(song=u32(u, q + 12))
     elif name in ('Crack', 'RandomCrack') and b - q >= 12 + 8 + 68:   # findings/script-effects.md "Crack"
@@ -649,6 +658,8 @@ def describe_effect(e, gens):
         return 'Tide: sea level drops by %g over %gs, stays low %gs, rises over %gs, stays high %gs, repeating' % (
             e['amplitude'], e['transition_duration'], e['low_duration'], e['transition_duration'], e['high_duration'])
     s = e['name']
+    if e['name'] == 'SpawnAnimal' and 'species' in e:
+        s += ' %d x %s at col %d row %d' % (e['count'], SPAWN_SPECIES.get(e['species'], e['species']), e['col'], e['row'])
     if e['name'] == 'RenderParam' and 'index' in e:
         s += ' entry %d %s' % (e['index'], 'on' if e['on'] else 'off')
     if 'target' in e:
