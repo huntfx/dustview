@@ -596,8 +596,8 @@ class LiveGame(Source):
                         es = live_generators.read_modifier_list(self.p, vec, 0.002)
                         if es:
                             self._latest_entries = (time.time(), es)
-                            if self._counter() == m0:      # whole read within one tick: keep its repels by tick
-                                self._log_repels(m0, es)
+                            if self._counter() == m0:      # whole read within one tick: keep its list by tick
+                                self._log_list(m0, es)
                 except Exception:
                     pass
             self._poll_script()
@@ -605,17 +605,27 @@ class LiveGame(Source):
 
     SCRIPT_KEEP = 1200                           # ticks of running-action snapshots kept (~40 s)
 
-    def _log_repels(self, m, es):
-        """The RepulseFluid (type 1) entries the game listed at tick counter m, for compare mode (repel_at). The
-        list is caught several times per tick; the first catch per tick is kept."""
-        log = self.__dict__.setdefault('repel_log', {})
-        if m in log:
-            return
+    def _log_list(self, m, es):
+        """The whole modifier list the game held at tick counter m (all types), for compare mode (entries_at /
+        repel_at). _list_loop catches each tick's list many times (every 2 ms); a catch made while the game is still
+        filling the list is shorter (springs at its end missing), so the longest catch per tick is kept
+        (2026-12-11; before, only repels were kept, from the first catch). short_catches counts catches shorter
+        than the one already kept for their tick."""
+        log = self.__dict__.setdefault('list_log', {})
         if log and m < max(log):                     # counter went back: new level
             log.clear()
-        log[m] = [dict(e) for e in es if e.get('type') == 1]
-        peaks = [e for e in log[m] if e.get('amount', 1) > 1.5]
-        if peaks:                                    # for the beat indicator (App.draw_beat)
+        old = log.get(m)
+        if old is not None and len(es) <= len(old):
+            if len(es) < len(old):
+                self.short_catches = getattr(self, 'short_catches', 0) + 1
+            return
+        if old is not None:
+            self.short_catches = getattr(self, 'short_catches', 0) + 1   # the one kept before was the short one
+        log[m] = [dict(e) for e in es]
+        self.list_catches = getattr(self, 'list_catches', 0) + (old is None)
+        had_peak = old is not None and any(e.get('type') == 1 and e.get('amount', 1) > 1.5 for e in old)
+        peaks = [e for e in log[m] if e.get('type') == 1 and e.get('amount', 1) > 1.5]
+        if peaks and not had_peak:                   # for the beat indicator (App.draw_beat)
             ev = self.__dict__.setdefault('peak_events', [])
             ev.append((time.time(), m, peaks))
             del ev[:-20]
@@ -623,20 +633,28 @@ class LiveGame(Source):
             for k in sorted(log)[:len(log) - self.SCRIPT_KEEP]:
                 del log[k]
 
+    def entries_at(self, tick, reach=3):
+        """The whole list the game held at `tick`: (entries, k) with k = the tick they come from (k == tick: exact),
+        the latest logged tick up to `reach` before it otherwise; (None, None) if nothing is logged there."""
+        log = getattr(self, 'list_log', None) or {}
+        for k in range(tick, tick - reach - 1, -1):
+            es = log.get(k)
+            if es is not None:
+                return es, k
+        return None, None
+
     def repel_at(self, tick, reach=3):
         """The repel entries the game listed at `tick` (exact: True), else those of the latest logged tick up to
         `reach` before it with one-tick peak pushes (amount > 1) turned back into normal ones (exact: False);
         (None, False) if nothing is logged."""
-        log = getattr(self, 'repel_log', None) or {}
-        es = log.get(tick)
-        if es is not None:
+        es, k = self.entries_at(tick, reach)
+        if es is None:
+            return None, False
+        es = [e for e in es if e.get('type') == 1]
+        if k == tick:
             return es, True
-        for k in range(tick - 1, tick - reach - 1, -1):
-            es = log.get(k)
-            if es is not None:
-                return [dict(e, radius=e['radius'] - 6, amount=1.0) if e.get('amount', 1) > 1.5 and e['f5'] < 0
-                        else e for e in es], False
-        return None, False
+        return [dict(e, radius=e['radius'] - 6, amount=1.0) if e.get('amount', 1) > 1.5 and e['f5'] < 0
+                else e for e in es], False
 
     def _poll_script(self):
         """Once per game tick: the level script's running actions (live_script; TerraForming, waves,
@@ -1694,7 +1712,7 @@ class CompareSource(Source):
             if self._params_obj is not self.game_params:   # the game's current parameters (tide / border level, ...)
                 self._params_obj = self.game_params
                 self.P = {n: float(v) for n, v in zip(galileo.PARAM_NAMES, np.asarray(self.game_params, np.float32))}
-            srcs = live.applied_sources()             # what the game applied this tick (fade-in, burial included)
+            srcs, ground = self._tick_list(live, self.model_tick + 1 + self.REPEL_OFFSET)   # the game's list of that tick
             vents = getattr(self, '_vents', None)
             if vents:                                 # volcano lava comes from the model's volcano (_volcano_frame)
                 srcs = [s for s in srcs if not (s.get('temperature', 0) > 0 and any(
@@ -1722,7 +1740,6 @@ class CompareSource(Source):
             G_before = G                              # the vegetation step reads this (game job order, ModelSource._loop)
             G = dustsim.tick(dict(G, plants=gg[6] if gg is not None and len(gg) > 6 else None), self.P, srcs, reps,
                              step_fn=self._game_step if fluid == 'game' else fluid_step_fn(fluid))
-            ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
             if ground:                                # HardGround / SoftGround (e.g. a power adding sand), RemoveWater (fire trees)
                 dustsim.apply_modifiers(G, ground, self.P)
             self._script_effects(G, self.model_tick + 1 + self.SCRIPT_OFFSET)
@@ -1799,6 +1816,60 @@ class CompareSource(Source):
             dF, dT = keep(dF, prev[0]), keep(dT, prev[1])
         game.diff = model.diff = (dF.astype(np.float32), dT.astype(np.float32))
 
+    SPRING_HOLD = 3                                # ticks a spring missing from the list keeps its last amount
+
+    def _tick_list(self, live, tick):
+        """Springs / vents / drains (type 0, as applied_sources gives them) and the one-tick entries (types 2-7) the game
+        listed at `tick`, from the reader's per-tick log (LiveGame.entries_at; 2026-12-11). Before, both came from the
+        latest list caught, whatever tick it belonged to: a model catching up several ticks used one list for all of
+        them, and a list caught half-filled dropped springs from the model (a 5-tick gap in one Story 3 spring gives
+        a ~1,000-cell blob downstream; findings/water-lava-sim.md TODO). Here:
+        - no tick logged near it: springs from the nearest earlier logged tick (up to 60 back), no one-tick entries;
+        - a spring seen in the last SPRING_HOLD ticks but missing now keeps its last amount (a misread lasts one
+          tick, a real switch-off lasts); a longer gap drops it;
+        - nothing logged at all (list not found yet / reader without the log): the latest list, as before.
+        Counters for the status line: list_exact / list_near / list_none, springs_held."""
+        es, k = live.entries_at(tick, reach=60) if hasattr(live, 'entries_at') else (None, None)
+        if es is None:
+            self.list_none = getattr(self, 'list_none', 0) + 1
+            ground = [e for e in (getattr(live, 'entries', None) or []) if 2 <= e.get('type', 0) <= 7]
+            return live.applied_sources(), ground
+        if k == tick:
+            self.list_exact = getattr(self, 'list_exact', 0) + 1
+            ground = [e for e in es if 2 <= e.get('type', 0) <= 7]
+        else:
+            self.list_near = getattr(self, 'list_near', 0) + 1
+            ground = []
+        srcs = [dict(col=e['col'], row=e['row'], radius=e['radius'], rate=e['amount'], sediment=e['sediment'],
+                     temperature=e['temperature']) for e in es if e.get('type') == 0]
+        key = lambda d: (round(d['col'], 2), round(d['row'], 2), round(d['radius'], 2), round(d['sediment'], 3),
+                         round(d['temperature'], 1))
+        seen = self.__dict__.setdefault('_springs_seen', {})   # key -> (source dict, tick last listed)
+        if seen and tick < max(t for _, t in seen.values()):   # re-sync / new level: start the memory again
+            seen.clear()
+        here = {key(d) for d in srcs}
+        for d in srcs:
+            seen[key(d)] = (d, tick)
+        for kk, (d, t) in list(seen.items()):
+            if kk in here:
+                continue
+            if tick - t <= self.SPRING_HOLD:
+                srcs.append(dict(d))
+                self.springs_held = getattr(self, 'springs_held', 0) + 1
+            else:
+                del seen[kk]
+        return srcs, ground
+
+    def list_note(self):
+        """Status-line text: how the model's ticks got the game's list."""
+        ex, near, none = (getattr(self, n, 0) for n in ('list_exact', 'list_near', 'list_none'))
+        if not (ex or near or none):
+            return ''
+        live = self.live
+        return (' | game list: %d of %d ticks exact, %d nearest, %d latest; springs held over a gap %d; '
+                'short catches %d of %d ticks' % (ex, ex + near + none, near, none, getattr(self, 'springs_held', 0),
+                                                  getattr(live, 'short_catches', 0), getattr(live, 'list_catches', 0)))
+
     def status(self):
         lag = self.game.tick - self.model_tick
         pair = getattr(self, 'pair', None)
@@ -1811,7 +1882,7 @@ class CompareSource(Source):
                                               'keeping up' % pair[1].tick if stale else '')) if lag else ''), frozen, self.note,
             self.script_note or 'script: -', self.live.status()) + (
             ' | repels from the game list: %d of %d ticks exact' % (self.repel_hits, self.repel_hits + self.repel_misses)
-            if getattr(self, 'repel_hits', None) is not None else '')
+            if getattr(self, 'repel_hits', None) is not None else '') + self.list_note()
 
     def stop(self):                                 # the live reader stays (App.live)
         self.running = False
