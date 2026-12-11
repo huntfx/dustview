@@ -1462,7 +1462,9 @@ class CompareSource(Source):
                 dur = a['cycle_duration'] if cyc else a['duration']
                 if dur and dur > 0 and a['timer'] >= 0:
                     t = a['timer'] % dur if (cyc and a.get('cycle')) else a['timer']
-                    if t < dur:
+                    if not cyc:                         # the game writes the tsunami's line with its timer of one
+                        t -= 1 / 31.0                   # more tick back than the waves' (live Map 3, 2026-12-11)
+                    if 0 <= t < dur:
                         level_schedule.add_wave_profile(profiles, level_schedule.SIDE[a['direction']], a['amplitude'], t, dur,
                                                         None if cyc else level_schedule.tsunami_table())
         vacts = self.live.script_at(tick + self.VOLCANO_OFFSET) or []

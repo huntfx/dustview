@@ -40,6 +40,19 @@ def front_depth(gain, side):
     return int(np.median(d)), int(d.max())
 
 
+def stop_model_thread(ms):
+    """model_from_map starts DustView's own model thread, which runs the level script and uses the same
+    simstep helper (TerraForming brushes through the game's job): driving the helper from here at the same
+    time corrupted the game-step run at random moments (2026-12-11, Story 11: 7 % of the water gone in one
+    tick, at a different time on every run). Stop that thread (it closes its helper on the way out) first."""
+    import threading
+    ms.stop()
+    for th in threading.enumerate():
+        if getattr(th, '_target', None) == ms._loop:
+            th.join(10)
+    ms.helper, ms._helper_image, ms._helper_holds, ms.helper_failed = None, None, None, False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('map', nargs='?', default='ALPHA_Map3_Vallee')
@@ -51,6 +64,7 @@ def main():
 
     import dustview
     ms = dustview.model_from_map(a.map)
+    stop_model_thread(ms)
     P = dict(ms.P)
     border = P['BorderWaterSurfaceHeight']
     side = level_schedule.SIDE[a.dir]
@@ -62,7 +76,7 @@ def main():
     t0 = time.time()
     print('%s: tsunami dir %d (edge %d) amplitude %g for %g s, border level %.2f; model step vs game DLL step'
           % (a.map, a.dir, side, a.amp, a.dur, border), flush=True)
-    print('  s   front model (median/max)   front game   |dW| max   cells |dW|>1   cells >5', flush=True)
+    print('  s   front model (median/max)   front game   |dW| max   cells |dW|>1   cells >5   shown', flush=True)
     for k in range(int(a.seconds * RATE)):
         t = k * dt
         prof = {}
@@ -80,8 +94,11 @@ def main():
             d = np.abs(Wm - Wg)[32:480, 32:480]
             fm = front_depth(np.abs(Wm) - np.abs(W0), side)
             fg = front_depth(np.abs(Wg) - np.abs(W0), side)
-            print('%3d   %4d / %4d             %4d / %4d   %8.3f   %10d   %8d'
-                  % ((k + 1) // RATE, fm[0], fm[1], fg[0], fg[1], d.max(), (d > 1).sum(), (d > 5).sum()), flush=True)
+            # cells DustView's differences view colours: above 0.05 and above 3 % of the local depth
+            depth = np.maximum(np.maximum(Wm, 0), np.maximum(Wg, 0))[32:480, 32:480]
+            shown = int((d > np.maximum(0.05, 0.03 * depth)).sum())
+            print('%3d   %4d / %4d             %4d / %4d   %8.3f   %10d   %8d   %5d'
+                  % ((k + 1) // RATE, fm[0], fm[1], fg[0], fg[1], d.max(), (d > 1).sum(), (d > 5).sum(), shown), flush=True)
     print('done in %.0f s' % (time.time() - t0), flush=True)
 
 
