@@ -45,6 +45,7 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
      Model tab Water / lava / sand: GPU runs the same step as CUDA kernels (tools/dustsim_gpu.py; NVIDIA
      card, `pip install "numba-cuda[cu12]"` into the venv, else greyed out; not bit-exact, not faster yet
      because the grid is copied to the card and back every tick). Start option --fluid off|game|model|gpu.
+     Vegetation / fire: GPU likewise (tools/ganja_gpu.py, bit-identical to the CPU step). --plants off|game|model|gpu.
   Click a totem (model mode) to build / remove its village. Villages count for the level script;
      repulsion comes from the village's learned songs (repel water: radius 26, repel lava: 23.33), not
      from the totem; a village keeps the songs it has in the save / live game. Totems: gold = village. A level started with
@@ -1294,7 +1295,7 @@ class ModelSource(Source):
         per tick), or None if
         vegetation is off or the helper is not available. Parameters: vegsim (species set per level:
         vegsim.level_set; ParamI and the propagate table partly guessed, findings/vegetation-fire-layers.md)."""
-        if VEGETATION_STEP == 'model':
+        if VEGETATION_STEP in ('model', 'gpu'):
             return self._vegetation_model(G)
         if VEGETATION_STEP != 'game' or self.helper_failed:
             return None
@@ -1345,7 +1346,11 @@ class ModelSource(Source):
             self._veg_consts = (name, vegsim.ganja_block(vegsim.level_set(name)), vegsim.propagate_table())
         _, block, prop = self._veg_consts
         ex = self.extra
-        c6, c7 = ganja_step.step_arrays(ex[6], ex[7], G['T'], G['soft'], G['W'], block, prop)
+        if VEGETATION_STEP == 'gpu':             # the same step as CUDA kernels, bit-identical (tools/ganja_gpu.py)
+            import ganja_gpu
+            c6, c7 = ganja_gpu.step_arrays(ex[6], ex[7], G['T'], G['soft'], G['W'], block, prop)
+        else:
+            c6, c7 = ganja_step.step_arrays(ex[6], ex[7], G['T'], G['soft'], G['W'], block, prop)
         out = np.zeros((8, N, N), np.uint32)     # lazily zeroed: only layers 6 / 7 are written
         out[6], out[7] = c6, c7
         return out
@@ -2090,7 +2095,8 @@ WAVE_STEP = 'model'           # waves and tide at the map edge from the level sc
 TERRAFORM_STEP = 'game'       # the level script's TerraForming brushes: 'off' | 'game' (the game's brush job in
                               # the helper, exact) | 'model' (terraform.apply_brush, approximate sampling)
 VEGETATION_STEP = 'model'     # 'off' | 'game' (the game's own vegetation / fire step via the helper) | 'model'
-                              # (ganja_step / ganja_step_nb, our re-implementation, exact against the DLL)
+                              # (ganja_step / ganja_step_nb, our re-implementation, exact against the DLL) | 'gpu'
+                              # (the same as CUDA kernels, tools/ganja_gpu.py, bit-identical to 'model')
 STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model', 'gpu': 'model on the GPU'}
 
 
@@ -3971,6 +3977,8 @@ def main():
     ap.add_argument('--profile-pan', action='store_true', help='with --profile: keep panning a 3x zoomed view, as a drag would')
     ap.add_argument('--fluid', choices=('off', 'game', 'model', 'gpu'),
                     help="water / lava / sand step at start (Model tab): model = CPU, gpu = CUDA (dustsim_gpu)")
+    ap.add_argument('--plants', choices=('off', 'game', 'model', 'gpu'),
+                    help="vegetation / fire step at start (Model tab): model = CPU, gpu = CUDA (ganja_gpu)")
     ap.add_argument('--speed', type=int, choices=(0, 1, 2, 4), help='with --model: start at this model speed (0 = as fast as possible)')
     ap.add_argument('--quit-after', type=float, metavar='S', help='close the window after S seconds (for timing runs)')
     a = ap.parse_args()
@@ -3979,6 +3987,11 @@ def main():
             sys.exit('--fluid gpu: ' + gpu_status())
         global FLUID_STEP
         FLUID_STEP = a.fluid
+    if a.plants:
+        if a.plants == 'gpu' and gpu_status():
+            sys.exit('--plants gpu: ' + gpu_status())
+        global VEGETATION_STEP
+        VEGETATION_STEP = a.plants
     root = tk.Tk()
     import level_schedule
     vil = level_schedule.parse_villages(a.villages) if a.villages else None

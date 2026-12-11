@@ -109,12 +109,12 @@ class ControlPanel:
                                      ('SOURCE_STEP', 'Sources / repels', ('off', 'game', 'model')),
                                      ('WAVE_STEP', 'Waves / tide', ('off', 'model')),
                                      ('TERRAFORM_STEP', 'Terraforming', ('off', 'game', 'model')),
-                                     ('VEGETATION_STEP', 'Vegetation / fire', ('off', 'game', 'model'))):
+                                     ('VEGETATION_STEP', 'Vegetation / fire', ('off', 'game', 'model', 'gpu'))):
             row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
             ttk.Label(row, text=label, width=17).pack(side='left')
             var = self.step_vars[attr] = tk.StringVar(value=getattr(dustview, attr))
             names = {'off': 'Disabled', 'game': 'Game', 'model': 'Model', 'gpu': 'GPU'}
-            if attr == 'FLUID_STEP':
+            if attr in ('FLUID_STEP', 'VEGETATION_STEP'):
                 names['model'] = 'CPU'
             for val in choices:
                 rb = self._radio(row, names[val], var, val,
@@ -123,12 +123,13 @@ class ControlPanel:
                     rb.state(['disabled'])
                 rb.pack(side='left', padx=(4, 0))
         ttk.Label(box, text="Game = the game's own simulation code, run in a helper program (matches the game "
-                            "exactly). Model = DustView's re-implementation. Compare mode (C) follows the Water / lava / "
+                            "exactly). Model / CPU / GPU = DustView's re-implementation. Compare mode (C) follows the Water / lava / "
                             "sand and Vegetation / fire choices too (changing one re-syncs it): Game there shows only what "
                             "happens outside the simulation step, Model also shows where DustView's step drifts from the "
                             "game's. Water / lava / sand: CPU and GPU are both DustView's model; GPU runs it on the "
                             "graphics card (same rules, tiny rounding differences that grow over time; "
-                            + ("greyed out: " + gpu_why if gpu_why else "needs an NVIDIA card") + "). Water, lava and sand are one step in "
+                            + ("greyed out: " + gpu_why if gpu_why else "needs an NVIDIA card") + "). Vegetation / fire: GPU gives exactly "
+                            "the CPU's result. Water, lava and sand are one step in "
                             "the game, so they share one choice. Sources / repels = springs, lava vents, drains "
                             "and village repels. Waves / tide = the level script's edge waves and sea level "
                             "(Disabled keeps the current level). Terraforming = the script's TerraForming "
