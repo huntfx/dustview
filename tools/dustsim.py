@@ -600,6 +600,152 @@ def tree_fire_burst(c6, c7, col, row, block):
     return n
 
 
+# ---------------------------------------------------------------- game-side grid edits (findings/ground-writers.md)
+def game_disc_cells(col, row, radius):
+    """Cells of dustai's disc iterator (0x100C6E40 / 0x100C6ED0) in its order: rows row - r .. row + r, each from
+    col - h to col + h with h = trunc(r x sin(acos(dy / r))) worked out in float (so e.g. r 5, dy 3 may give 3, not 4)."""
+    import math
+    f = np.float32
+    r = int(radius)
+    out = []
+    for y in range(row - r, row + r + 1):
+        if r > 0:
+            x = f(f(y - row) / f(r))
+            h = int(f(f(math.sin(float(f(math.acos(float(x)))))) * f(r)))
+        else:
+            h = 0
+        out.extend((c, y) for c in range(col - h, col + h + 1))
+    return out
+
+
+def game_ring_cells(col, row, radius):
+    """Cells of dustai's circle iterator (0x100C6AB0 / 0x100C6C70, Andres' digital circle; its middle test is
+    d <= 2 (r - y) where the textbook has <), in its order, duplicates as the game gives them."""
+    r = int(radius)
+    x, y, d = 0, r, r - 1
+    out = []
+    while y >= x:
+        out.append((col + x, row + y))
+        if x != y:
+            out.append((col + y, row + x))
+        if x:
+            out.append((col - x, row + y))
+        if y != x:
+            out.append((col - y, row + x))
+        if y:
+            out.append((col + x, row - y))
+        if y and x and x != y:
+            out.append((col + y, row - x))
+        if x and y:
+            out.append((col - x, row - y))
+        if y and x and x != y:
+            out.append((col - y, row - x))
+        if d >= 2 * x:
+            d, x = d - 2 * x - 1, x + 1
+        elif d <= 2 * (r - y):
+            d, y = d + 2 * y - 1, y - 1
+        else:
+            d, y, x = d + 2 * (y - x) - 2, y - 1, x + 1
+    return out
+
+
+def ring_edit(T, W, col, row, amount, radius, mode=0):
+    """One ring request (manager list +0x128, dustai 0x100D77D0; pushed by Vestige ripples): on every ring cell
+    inside 33..478, ground := max(ground, 0) + sign(amount) x |amount| (sign(0) = +1); mode 1 limits |amount| to
+    the cell's fluid. Sand is not touched. In place."""
+    f = np.float32
+    a = abs(f(amount))
+    s = f(1) if f(amount) >= 0 else f(-1)
+    for c, r in game_ring_cells(int(col), int(row), radius):
+        if 33 <= c < 479 and 33 <= r < 479:
+            m = a
+            if mode == 1 and a - W[r, c] >= 0:
+                m = f(W[r, c])
+            T[r, c] = max(f(T[r, c]), f(0)) + s * m
+
+
+def apply_cell_edits(G, lists, extra=None):
+    """Apply one frame's manager cell lists (live_generators.read_cell_lists) as the game's manager update does
+    (dustai 0x100DC610): set values, list by list in this order, entries in push order: sand, ground, fluid,
+    component 3 (twice), plant type, vegetation time, fire time; then the ring requests. G: dustsim state (T, soft,
+    W, sed); extra: the 8-component uint32 grid for the plant lists (components 6 / 7), or None to skip them.
+    Returns the number of entries applied."""
+    n = 0
+    for name, key in (('sand', 'soft'), ('ground', 'T'), ('fluid', 'W'), ('comp3', 'sed'), ('comp3b', 'sed')):
+        a = G[key]
+        for c, r, v in lists.get(name, ()):
+            if c < 512 and r < 512:
+                a[r, c] = v
+                n += 1
+    if extra is not None and len(extra) > 7:
+        c6, c7 = extra[6], extra[7]
+        for c, r, v in lists.get('plant', ()):         # whole low byte, both timers 0, fire bit off (0x100DC6xx)
+            if c < 512 and r < 512:
+                c6[r, c] = np.uint32(((int(c6[r, c]) & ~0xFF) | (v & 0xFF)) & ~0x40)
+                c7[r, c] = 0
+                n += 1
+        for c, r, v in lists.get('vegtime', ()):
+            if c < 512 and r < 512:
+                c7[r, c] = np.uint32((int(c7[r, c]) & 0xFFFF0000) | (v & 0xFFFF))
+                n += 1
+        for c, r, v in lists.get('firetime', ()):       # 0x100D74B0: fire time, fire bit = (value != 0)
+            if c < 512 and r < 512:
+                c7[r, c] = np.uint32((int(c7[r, c]) & 0xFFFF) | ((v & 0xFFFF) << 16))
+                c6[r, c] = np.uint32(int(c6[r, c]) | 0x40 if v else int(c6[r, c]) & ~0x40)
+                n += 1
+    for c, r, amount, radius, mode in lists.get('ring', ()):
+        ring_edit(G['T'], G['W'], c, r, amount, radius, mode)
+        n += 1
+    return n
+
+
+SMOOTH_FIFTH = np.float32(0.2)       # [0x101548C4]
+
+
+def smooth_rock(T, soft, col, row, radius, weight):
+    """The game's rock smoothing (manager list +0x168, dustai 0x100D79A0; the editor's Ctrl-smooth and calderas):
+    over game_disc_cells, cells 34..477, rock = ground - sand:
+        new = rock + (0.2 x (rock[row+1] + rock + rock[row-1] + rock[col-1] + rock[col+1]) - rock) x weight,
+    0 if not above 0; ground := new + sand (sand kept). Written in place in the iterator's order, so later cells
+    see earlier results (as the game). Float32 throughout."""
+    f = np.float32
+    w = f(weight)
+    for c, r in game_disc_cells(int(col), int(row), radius):
+        if not (34 <= c < 478 and 34 <= r < 478):
+            continue
+        rk = lambda y, x: f(T[y, x]) - f(soft[y, x])
+        r0 = rk(r, c)
+        s = rk(r + 1, c) + r0
+        s = s + rk(r - 1, c)
+        s = s + rk(r, c - 1)
+        s = rk(r, c + 1) + s
+        new = f(f(f(s * SMOOTH_FIFTH) - r0) * w) + r0
+        if new <= 0:
+            new = f(0)
+        T[r, c] = new + f(soft[r, c])
+
+
+def smooth_sand(T, soft, col, row, radius, weight):
+    """The game's sand smoothing (manager list +0x178, dustai 0x100D7D50): only cells with sand > 0, cells 34..477;
+    the ground surface g moves the same way, new = g + (0.2 x (5-cell plus sum) - g) x weight, and is written only
+    where new > rock (sand := new - rock, ground := new): sand never goes below 0 and rock is not touched."""
+    f = np.float32
+    w = f(weight)
+    for c, r in game_disc_cells(int(col), int(row), radius):
+        if not (34 <= c < 478 and 34 <= r < 478) or not soft[r, c] > 0:
+            continue
+        g0 = f(T[r, c])
+        rock = g0 - f(soft[r, c])
+        s = f(T[r + 1, c]) + g0
+        s = s + f(T[r - 1, c])
+        s = s + f(T[r, c - 1])
+        s = s + f(T[r, c + 1])
+        new = f(f(f(s * SMOOTH_FIFTH) - g0) * w) + g0
+        if new - rock > 0:
+            soft[r, c] = new - rock
+            T[r, c] = new
+
+
 # ---------------------------------------------------------------- explosive trees (DustAi::BangTree)
 def bang_tree_hole(T, col, row, hole_radius=30.0, hole_depth=20.0):
     """The crater an explosive tree blasts (dustai 0x1007D870, read 2026-11-27), on the ground surface T in place;

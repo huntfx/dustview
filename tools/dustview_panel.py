@@ -165,6 +165,13 @@ class ControlPanel:
             ttk.Label(row, text=label, width=10).pack(side='left')
             ttk.Scale(row, from_=lo, to=hi, variable=var, command=cmd, takefocus=False).pack(side='left', fill='x', expand=True)
             ttk.Label(row, textvariable=text, width=7).pack(side='left')
+        self.game_smooth = tk.BooleanVar(value=getattr(app, 'game_smooth', True))
+        self._check(box, 'Sand / rock smoothing by the game\'s rule', self.game_smooth,
+                    lambda: setattr(app, 'game_smooth', self.game_smooth.get())).pack(anchor='w', pady=(4, 0))
+        ttk.Label(box, text='The built-in editor\'s smoothing: each cell moves towards the mean of itself and its 4 '
+                            'neighbours, cell by cell, so it evens out slowly. Rock keeps its sand; sand only fills '
+                            'or thins and never cuts into rock. Off: DustView\'s own, over a 5 x 5 square (faster).',
+                  wraplength=250, foreground='#666').pack(fill='x')
         ttk.Label(box, text='Lava heat (as in the game):').pack(anchor='w', pady=(4, 0))
         for key, text, temp in dv.LAVA_BRUSH_TEMPERATURES:
             self._radio(box, text, self.lava_choice, key,

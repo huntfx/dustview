@@ -522,6 +522,10 @@ class LiveGame(Source):
                     if self.vec is not None:
                         self.refresh_sources(paused_check=True)
                 delta = live_generators.dustai_delta(self.p) if delta is None else delta
+                try:                                     # the manager whose cell lists _list_loop catches
+                    self.cell_mgr = live_generators.cell_manager(self.p, delta, getattr(self, 'vec', None))
+                except Exception:
+                    pass
                 if getattr(self, 'script_reader', None) is None:
                     import live_script, live_music
                     self.music_reader = live_music.BarReader(self.p, delta)
@@ -581,6 +585,7 @@ class LiveGame(Source):
                 self.script_log = {}                     # nor its script snapshots
                 self.volcano_addrs, self.volcanoes_scanned = [], False   # nor its volcanoes
                 self.__dict__.pop('seen_repulsors', None)   # the old level's repels
+                self.__dict__.pop('cell_log', None)          # and its cell lists
                 self._last_count = None
 
     def _list_loop(self):
@@ -601,8 +606,36 @@ class LiveGame(Source):
                                 self._log_list(m0, es)
                 except Exception:
                     pass
+            mgr = getattr(self, 'cell_mgr', None)
+            if mgr:
+                try:
+                    m0 = self._counter()
+                    cl = live_generators.read_cell_lists(self.p, mgr)
+                    if cl and self._counter() == m0:
+                        self._log_cells(m0, cl)
+                except Exception:
+                    pass
             self._poll_script()
             time.sleep(0.002)
+
+    def _log_cells(self, m, cl):
+        """The manager's cell lists at tick counter m (findings/ground-writers.md: worm digs, craters, planting,
+        burning cells, Vestige rings). Filled during the frame and emptied by the same update as the per-tick
+        list, so caught the same way; per list the longest catch of a tick is kept. For compare mode (cells_at)."""
+        log = self.__dict__.setdefault('cell_log', {})
+        if log and m < max(log):                     # counter went back: new level
+            log.clear()
+        old = log.setdefault(m, {})
+        for k, es in cl.items():
+            if len(es) > len(old.get(k, ())):
+                old[k] = es
+        if len(log) > self.SCRIPT_KEEP:
+            for k in sorted(log)[:len(log) - self.SCRIPT_KEEP]:
+                del log[k]
+
+    def cells_at(self, tick):
+        """The manager's cell lists caught at exactly `tick` ({} if none: most ticks have none)."""
+        return (getattr(self, 'cell_log', None) or {}).get(tick, {})
 
     SCRIPT_KEEP = 1200                           # ticks of running-action snapshots kept (~40 s)
 
@@ -1749,6 +1782,12 @@ class CompareSource(Source):
                 dustsim.apply_modifiers(G, ground, self.P)
             self._script_effects(G, self.model_tick + 1 + self.SCRIPT_OFFSET)
             extra = self._vegetation_tick(G_before) if VEGETATION_STEP != 'off' else None   # the Model tab's choice
+            # the game's own cell edits of that tick (worms, explosive-tree craters, planting, plant power, burning
+            # cells, released trees, Vestige rings; findings/ground-writers.md), after the step as the per-tick list;
+            # plant lists only when the model runs vegetation (else the plants come from the game anyway)
+            cells = live.cells_at(self.model_tick + 1 + self.REPEL_OFFSET) if hasattr(live, 'cells_at') else {}
+            if cells:
+                self.cell_edits = getattr(self, 'cell_edits', 0) + dustsim.apply_cell_edits(G, cells, extra)
             with self.lock:
                 if self.gen == gen:                   # not re-synced meanwhile
                     self.G, self.model_tick = G, self.model_tick + 1
@@ -1873,7 +1912,10 @@ class CompareSource(Source):
         live = self.live
         return (' | game list: %d of %d ticks exact, %d nearest, %d latest; springs held over a gap %d; '
                 'short catches %d of %d ticks' % (ex, ex + near + none, near, none, getattr(self, 'springs_held', 0),
-                                                  getattr(live, 'short_catches', 0), getattr(live, 'list_catches', 0)))
+                                                  getattr(live, 'short_catches', 0), getattr(live, 'list_catches', 0))
+                + ('; game cell edits applied %d (%d ticks caught)' % (getattr(self, 'cell_edits', 0),
+                                                                     len(getattr(live, 'cell_log', None) or {}))
+                   if getattr(live, 'cell_mgr', None) else ''))
 
     def status(self):
         lag = self.game.tick - self.model_tick
@@ -2267,8 +2309,12 @@ def _box_mean(a, k, weight=None):
     return np.where(n > 0, s / np.maximum(n, 1e-9), 0)
 
 
-def smooth_edit(tool, col, row, radius, dt, strength=10.0):
-    """An edit for ModelSource.edit: the smoothing brush (middle button). Every cell in the disc moves
+def smooth_edit(tool, col, row, radius, dt, strength=10.0, game_rule=True):
+    """An edit for ModelSource.edit: the smoothing brush (middle button).
+    game_rule (rock / sand, default since 2026-12-12): the game's own editor smoothing (dustsim.smooth_rock /
+    smooth_sand, exact copies of dustai 0x100D79A0 / 0x100D7D50: 5-cell plus, the game's disc, written in place;
+    findings/ground-writers.md), once per call with weight 1 - 0.5^(dt x strength / SMOOTH_HALF_LIFE) (the game's
+    own per-frame weight is an editor setting, not read). Otherwise, and for water / lava: every cell in the disc moves
     towards the mean of the 5 x 5 square around it, height += (mean - height) x weight (the game's own
     terrain smoothing formula as SkoFix describes it, dustai 0x1004E0E0; its radius and weight are not known,
     so SMOOTH_REACH / SMOOTH_HALF_LIFE are chosen), weight = 1 - 0.5^(dt x strength / SMOOTH_HALF_LIFE).
@@ -2285,6 +2331,9 @@ def smooth_edit(tool, col, row, radius, dt, strength=10.0):
     if y0 >= y1 or x0 >= x1:
         return lambda G: None
     w = 1.0 - 0.5 ** (max(dt, 0.0) * max(strength, 0.0) / SMOOTH_HALF_LIFE)
+    if game_rule and tool in ('rock', 'sand'):
+        rule = dustsim.smooth_rock if tool == 'rock' else dustsim.smooth_sand
+        return lambda G: rule(G['T'], G['soft'], col, row, r, w)
     yy, xx = np.mgrid[y0:y1, x0:x1]
     inside = (yy - row) ** 2 + (xx - col) ** 2 <= radius * radius
     f32 = np.float32
@@ -3013,7 +3062,8 @@ class App:
         self.paint_time = now
         r, c = self.idx_r[self.mouse], self.idx_c[self.mouse]
         if self.painting == 'smooth':
-            self.src.edit(smooth_edit(self.tool, int(c), int(r), self.brush_radius, dt, self.brush_strength))
+            self.src.edit(smooth_edit(self.tool, int(c), int(r), self.brush_radius, dt, self.brush_strength,
+                                      getattr(self, 'game_smooth', True)))
             return
         self.src.edit(brush_edit(self.tool, int(c), int(r), self.brush_radius,
                                  self.painting * self.brush_strength * dt, self.src.P, self.lava_temperature))

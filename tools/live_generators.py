@@ -174,6 +174,51 @@ def read_modifier_list(p, vec, settle=0.03, last_tick=False):
     return out
 
 
+# ---------------------------------------------------------------- the manager's cell lists (findings/ground-writers.md)
+DUST_MANAGER = 0x1017989C            # DustManager pointer; [+0x2C] = the cell-list manager M (whose +0x11C is the
+                                     # per-tick modifier list's {ptr, count, cap}, the `vec` above)
+# M + offset -> (name, value format); entries (u32 col, u32 row, value), 12 bytes; vector {?, ptr, count, cap}.
+# The manager's update (dustai 0x100DC610) writes them into the grid in this order and then empties every list.
+CELL_LISTS = ((0x38, 'sand', 'f'), (0x48, 'ground', 'f'), (0x58, 'fluid', 'f'), (0x68, 'comp3', 'f'),
+              (0x78, 'comp3b', 'f'), (0x08, 'plant', 'I'), (0x18, 'vegtime', 'I'), (0x28, 'firetime', 'I'))
+RING_LIST = 0x128                    # 20-byte entries {u32 col, u32 row, f32 amount, i32 radius, i32 mode} (Vestiges)
+CELL_LIST_MAX = 20000
+
+
+def cell_manager(p, delta, vec=None):
+    """Address of the cell-list manager M: [[DustManager] + 0x2C], or vec - 0x11C from the modifier list's vector."""
+    if delta is not None:
+        try:
+            g = struct.unpack('<I', p.read(DUST_MANAGER + delta, 4))[0]
+            m = struct.unpack('<I', p.read(g + 0x2C, 4))[0] if g else 0
+            if m:
+                return m
+        except Exception:
+            pass
+    return vec - 0x11C if vec is not None else None
+
+
+def read_cell_lists(p, M):
+    """The manager's cell lists as they are now: {name: [(col, row, value), ...]} in push order (only non-empty
+    lists), plus 'ring': [(col, row, amount, radius, mode), ...]. The game empties them every frame, so poll."""
+    hdr = p.read(M, 0x140)
+    if hdr is None:
+        return {}
+    out = {}
+    for off, name, fmt in CELL_LISTS:
+        ptr, n = struct.unpack_from('<2I', hdr, off + 4)
+        if 0 < n <= CELL_LIST_MAX and ptr:
+            raw = p.read(ptr, 12 * n)
+            if raw is not None:
+                out[name] = list(struct.iter_unpack('<2I' + fmt, raw))
+    ptr, n = struct.unpack_from('<2I', hdr, RING_LIST + 4)
+    if 0 < n <= 4096 and ptr:
+        raw = p.read(ptr, 20 * n)
+        if raw is not None:
+            out['ring'] = list(struct.iter_unpack('<2Ifii', raw))
+    return out
+
+
 # ---------------------------------------------------------------- totems (DustAi::Statue / DustAi::Village)
 STATUE_VTABLES = (0x1015B470, 0x1015B460)     # +0, +4 of a Statue object (preferred VAs)
 VILLAGE_VTABLES = (0x1015BEE0, 0x1015BED0)    # +0, +4 of a Village object
