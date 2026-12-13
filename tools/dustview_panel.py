@@ -358,6 +358,15 @@ class ControlPanel:
             b = self._button(box, text, lambda a=action, m=message: app.fun(a, m))
             b.pack(fill='x', pady=(0, 2))
             self.fun_btns.append(b)
+        box = self._section("Another map's water", tab_fun)
+        self.pour_level = tk.StringVar(value=self._level_label(self._default_level()))
+        c = self._combo(box, self.pour_level, list(self.level_labels), width=32)
+        c.pack(fill='x')
+        b = self._button(box, 'Pour its water and lava onto this map',
+                         lambda: app.pour_from_level(self.level_labels.get(self.pour_level.get())))
+        b.pack(fill='x', pady=(2, 0))
+        self.fun_btns.append(b)
+        self.pour_combo = c
 
         ttk.Label(f, text='Hover the map for cell values.  Esc quits.', foreground='#666').pack(anchor='w', pady=(6, 0))
 
@@ -594,6 +603,7 @@ class ControlPanel:
         self._sync_totems(src if model else None)
         for w in [self.sea_check, self.sea_scale] + self.fun_btns:
             self._enable(w, model)
+        self._enable(self.pour_combo, model, readonly=True)
         if model:
             custom = src.sea_level
             own = src.level_sea_level()
@@ -626,7 +636,7 @@ class ControlPanel:
 
     @staticmethod
     def _enable(w, on, readonly=False):
-        want = ('readonly',) if (on and readonly) else (('!disabled',) if on else ('disabled',))
+        want = ('!disabled', 'readonly') if (on and readonly) else (('!disabled',) if on else ('disabled',))
         if on != (not w.instate(['disabled'])):
             w.state(want)
 

@@ -1152,6 +1152,22 @@ class ModelSource(Source):
     def swap_water_lava(self):
         self.edit(swap_water_lava)
 
+    def pour_from_level(self, name, done=None):
+        """Another level's water and lava (as its level file starts) onto this map's ground. The file is read
+        in a thread (about a second); done(msg) is called from it when the edit is queued."""
+        def run():
+            import compare_sim
+            try:
+                _, _, W2, C32, _ = compare_sim.load_sav_grids(os.path.join(compare_sim.SAVES, name + '.sav'))
+            except Exception as e:
+                if done:
+                    done('could not read %s: %s' % (name, e))
+                return
+            self.edit(lambda G: pour_other_map(G, W2, C32))
+            if done:
+                done("%s's water and lava poured onto this map" % name)
+        threading.Thread(target=run, daemon=True).start()
+
     def remove_all_plants(self):
         self.edit_plants(remove_plants)
 
@@ -2201,7 +2217,19 @@ def swap_water_lava(G):
     sed[lava] = 0
 
 
-COVER_TYPES = range(1, 9)        # ground-cover plants (1-4 spread, 5-8 their later forms); 9 / 10 trees, 11-14 village
+def pour_other_map(G, W2, sed2):
+    """Fun tab: another map's water and lava (depths, mud / lava heat) put onto this map's ground, inside the
+    simulated area; stored outflows cleared. Where this map's ground is higher than the other's, its water now
+    stands that much higher and floods. Recreates on purpose the map-switch bug of 2026-12-13 (two model
+    threads sharing the GPU buffers, docs/dustview-performance.md "GPU steps and switching maps")."""
+    S = dustsim.SKIP
+    i = (slice(S, -S), slice(S, -S))
+    G['W'][i] = np.asarray(W2, np.float32)[i]
+    G['sed'][i] = np.asarray(sed2, np.float32)[i]
+    G['F'][(slice(None),) + i] = 0
+
+
+COVER_TYPES = range(1, 9)       # ground-cover plants (1-4 spread, 5-8 their later forms); 9 / 10 trees, 11-14 village
 
 
 def grow_plants(ex, G, block):
@@ -3024,6 +3052,12 @@ class App:
         if self.is_model():
             getattr(self.src, action)()
             self.say(message)
+
+    def pour_from_level(self, name):
+        """Fun tab: another level's water and lava onto this map's ground (model mode)."""
+        if self.is_model() and name:
+            self.say('reading %s...' % name)
+            self.src.pour_from_level(name, done=self.say)
 
     def remove_all_water(self):
         self.fun('remove_all_water', 'all water removed (the sea flows back in from the edge unless the sea level is below the ground there)')
