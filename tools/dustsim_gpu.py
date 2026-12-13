@@ -17,6 +17,7 @@ Needs numba-cuda (`pip install "numba-cuda[cu12]"` in FromDust/.venv) and an NVI
 whether it can run. numba-cuda 0.30.4 still uses np.row_stack, which numpy 2.5 removed: shimmed below.
 """
 import math
+import threading
 import warnings
 import numpy as np
 
@@ -271,8 +272,18 @@ _ZERO_PLANTS = {}
 BLOCK = (32, 8)
 
 
+_LOCK = threading.Lock()   # one set of buffers per grid size, shared by every caller: one step at a time
+                           # (DustView runs two model threads for a moment while a new map loads; without the
+                           # lock their uploads / downloads interleaved and each map got parts of the other's grid)
+
+
 def step(G, P):
     """Same as dustsim_nb.step (within float rounding), on the GPU. Returns fresh host arrays."""
+    with _LOCK:
+        return _step(G, P)
+
+
+def _step(G, P):
     from dustsim import EROSION_BLOCKING
     N, M = G['T'].shape
     b = _BUF.get((N, M))

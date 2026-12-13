@@ -19,6 +19,7 @@ Needs numba-cuda and an NVIDIA GPU (dustsim_gpu.available(); the same check).
 """
 import os
 import sys
+import threading
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -306,6 +307,15 @@ def step_device(c6, c7, T, So, W, block, propagate, soft_min=10, default_growing
 def step_arrays(c6, c7, T, So, W, block, propagate, soft_min=10, default_growing=1, fire_progress=10,
                 burned_time=246):
     """Same as ganja_step.step_arrays (bit-identical), on the GPU: host arrays in, fresh host (c6, c7) out."""
+    with _LOCK:      # shared buffers: one step at a time (two DustView model threads overlap while a map loads)
+        return _step_arrays(c6, c7, T, So, W, block, propagate, soft_min, default_growing, fire_progress,
+                            burned_time)
+
+
+_LOCK = threading.Lock()
+
+
+def _step_arrays(c6, c7, T, So, W, block, propagate, soft_min, default_growing, fire_progress, burned_time):
     N = c6.shape[0]
     b = _buffers(N)
     s = b.stream
