@@ -322,7 +322,12 @@ class Scenery:
             res = build(level)
             if not res[3]:
                 res = None
-            self.status = '%d meshes' % len(res[3]) if res else 'no scenery on this level'
+                self.status = 'no scenery on this level'
+            elif not np.isfinite(res[0]).any():             # Story 6: all meshes lie far outside the map
+                self.status = 'no scenery near the map (%d meshes, all further out)' % len(res[3])
+                res = None
+            else:
+                self.status = '%d meshes' % len(res[3])
         except (KeyError, OSError, ValueError) as e:        # no NN.wor (story 7, challenge maps)
             res = None
             self.status = 'no scenery (%s)' % e.__class__.__name__
