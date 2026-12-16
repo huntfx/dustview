@@ -649,6 +649,45 @@ def game_ring_cells(col, row, radius):
     return out
 
 
+# Village founding (dustai, read 2026-12-11 / 12-16; findings/vegetation-fire-layers.md "Where new plants come
+# from"): the village update (0x10077F60) once, when the village gets its totem, queues HardGround -a then
+# SoftGround +a on the per-tick modifier list (0x10072E90, a = m_minSoftGroundQauntityToVeget 0.5, disc radius
+# m_threatDetectionRadiusFactor x m_influenceRadius = 1.5 x 19 = 28.5 cells: rock turned to sand), and from the
+# same update on plants one ring of its disc per AI update (0x10076960): rings 0..trunc(1.5 x 19 x 2/3) = 19.
+VILLAGE_INFLUENCE = 19.0          # m_influenceRadius live on Map 10 (Village_0.ai says 14; the saves fit 19)
+VILLAGE_THREAT_FACTOR = 1.5       # m_threatDetectionRadiusFactor
+VILLAGE_MIN_SAND = 0.5            # m_minSoftGroundQauntityToVeget
+VILLAGE_PLANT_TYPE = 11           # first village-vegetation type in the statue's VegetToKnowledge list (always 11)
+VILLAGE_LAST_RING = int(np.float32(VILLAGE_THREAT_FACTOR) * np.float32(VILLAGE_INFLUENCE) * np.float32(2 / 3))
+
+
+def village_soften(G, col, row, P=None):
+    """A village's founding ground edit (dustai 0x10072E90): HardGround -0.5 then SoftGround +0.5 on the disc
+    of radius 1.5 x influence around its cell, as two per-tick modifier entries. In place."""
+    r = VILLAGE_THREAT_FACTOR * VILLAGE_INFLUENCE
+    apply_modifiers(G, [dict(type=2, col=col, row=row, radius=r, amount=-VILLAGE_MIN_SAND),
+                        dict(type=3, col=col, row=row, radius=r, amount=VILLAGE_MIN_SAND)], P)
+
+
+def village_plant_ring(c6, c7, soft, col, row, ring, ptype=VILLAGE_PLANT_TYPE, min_sand=VILLAGE_MIN_SAND):
+    """One ring of a village's planting (dustai 0x10076960): every cell of the game's circle of radius `ring`
+    (game_ring_cells) inside 33..478 that is not burned (component 6 bit 0x80), has sand >= min_sand and is
+    not already `ptype` gets `ptype` the way the manager's drain writes a type entry (0x100DC610: whole low
+    byte, so a seedling with fire / burned bits clear; both timers 0; random nibble kept). In place; returns
+    the number of cells planted."""
+    n = 0
+    for c, r in game_ring_cells(int(col), int(row), ring):
+        if not (33 <= c < 479 and 33 <= r < 479):
+            continue
+        v = int(c6[r, c])
+        if v & 0x80 or (v & 15) == ptype or soft[r, c] < np.float32(min_sand):
+            continue
+        c6[r, c] = np.uint32((v & ~0xFF) | ptype)
+        c7[r, c] = 0
+        n += 1
+    return n
+
+
 def ring_edit(T, W, col, row, amount, radius, mode=0):
     """One ring request (manager list +0x128, dustai 0x100D77D0; pushed by Vestige ripples): on every ring cell
     inside 33..478, ground := max(ground, 0) + sign(amount) x |amount| (sign(0) = +1); mode 1 limits |amount| to

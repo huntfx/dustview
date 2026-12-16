@@ -46,7 +46,9 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
      card, `pip install "numba-cuda[cu12]"` into the venv, else greyed out; not bit-exact, not faster yet
      because the grid is copied to the card and back every tick). Start option --fluid off|game|model|gpu.
      Vegetation / fire: GPU likewise (tools/ganja_gpu.py, bit-identical to the CPU step). --plants off|game|model|gpu.
-  Click a totem (model mode) to build / remove its village. Villages count for the level script;
+  Click a totem (model mode) to build / remove its village. Building one does the game's founding edits:
+     rock turned to sand within 28.5 cells, then village ground (plant type 11) planted ring by ring out to
+     19 cells, which the plant step spreads as cover (VILLAGE_PLANTING). Villages count for the level script;
      repulsion comes from the village's learned songs (repel water: radius 26, repel lava: 23.33), not
      from the totem; a village keeps the songs it has in the save / live game. Totems: gold = village. A level started with
      --model or from the panel has no villages (as shipped); --progress auto|PATH takes them from a save.
@@ -163,6 +165,12 @@ def state_to_grid(G, like=None):
 SONG_RADIUS = {'water': 26.0, 'lava': 35 * 2 / 3}
 VILLAGE_REPEL_RULE = True    # model: songs only while threatened (dustsim.VillageRepels); False = every tick
 SONG_MODE = {'water': -1, 'lava': +1}
+# Founding a village in the model (Totem click / placed totem) does what the game does once when a village
+# gets its totem (dustsim.village_soften / village_plant_ring, dustai 0x10072E90 / 0x10076960): rock turned to
+# sand within 28.5 cells, then type 11 (village ground, spread by the plant step as type 1) planted ring by
+# ring out to 19 cells, one ring per model tick (the game: one per AI update). Villages already built in a
+# save or the live game have planted already and are left alone. False = founding changes no cells.
+VILLAGE_PLANTING = True
 def with_knowledge(totems, level=None):
     """Give every totem the repel-water knowledge (assumption: all villages repel water; the exact rule
     is in the game code, not read yet). Lava repel stays as found. Returns the totems (changed in place)."""
@@ -959,6 +967,7 @@ class ModelSource(Source):
         self.pending, self.edits = [], 0         # queued edits (functions on the state dict), edits applied
         self.schedule = schedule                 # level_schedule.LevelSchedule: script-driven sources + tide
         self.totems = [dict(t) for t in totems] if totems else []
+        self.plantings = []                      # villages founded here, still planting: [col, row, next ring]
         self.loose_repulsors = list(self.other_modifiers)   # repulsors that belong to no totem: kept as they are
         if self.totems:                          # villages + their songs define the repulsors and the village count
             self.loose_repulsors = songs_from_modifiers(self.totems, self.other_modifiers, mark_built=True)
@@ -1026,6 +1035,8 @@ class ModelSource(Source):
             # before the step (GalileoSimulatorWater.dll UpdateSimulatorAndDisplay; findings/vegetation-fire-layers.md
             # "Job order"): so the plants see the ground / water of G_before, not this tick's
             extra = self._vegetation_tick(G_before)
+            if self.plantings:                   # villages founded in the model plant their disc ring by ring
+                extra = self._village_planting(G, extra)
             with self.lock:
                 self.G, self.tick, self.sources = G, self.tick + 1, srcs
                 self.level_sources, self.off_sources = level, off
@@ -1496,6 +1507,7 @@ class ModelSource(Source):
                  power=free[0], built=True, water=SONG_RADIUS['water'], lava=0.0, placed=True)
         self.totems = self.totems + [t]          # a new list: the panel and the script see it at once
         self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
+        self.found_village(t)
         return t
 
     def remove_totem(self, t):
@@ -1507,6 +1519,36 @@ class ModelSource(Source):
         only act while the village exists."""
         t['built'] = not t.get('built')
         self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
+        if t['built']:
+            self.found_village(t)
+
+    def found_village(self, t):
+        """The game's one-off founding edits for the village at totem t (VILLAGE_PLANTING): the rock -> sand
+        modifiers now (before the next tick), then its planting, one ring per tick from the next tick on.
+        Removing a village leaves its plants; building it again plants again, as a new founding."""
+        if not VILLAGE_PLANTING:
+            return
+        col, row = int(t['col']), int(t['row'])
+        P = self.P
+        self.edit(lambda G: dustsim.village_soften(G, col, row, P))
+        with self.lock:
+            self.plantings = [p for p in self.plantings if (p[0], p[1]) != (col, row)] + [[col, row, 0]]
+
+    def _village_planting(self, G, extra):
+        """One ring of every village still planting (dustsim.village_plant_ring), on this tick's sand (G) and
+        plant layers (`extra` from the plant step, or a copy of the current ones when that step is off)."""
+        if extra is None:
+            if self.extra is None or len(self.extra) < 8:
+                return None
+            extra = self.extra.copy()            # published frames keep the old layers
+        with self.lock:
+            todo = list(self.plantings)
+        for p in todo:
+            dustsim.village_plant_ring(extra[6], extra[7], G['soft'], p[0], p[1], p[2])
+            p[2] += 1
+        with self.lock:
+            self.plantings = [p for p in self.plantings if p[2] <= dustsim.VILLAGE_LAST_RING]
+        return extra
 
 
 class CompareSource(Source):
