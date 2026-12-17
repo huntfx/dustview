@@ -173,6 +173,8 @@ class LevelSchedule:
         self.repel_triggers = []                          # running RepelTrigger effects (forced_songs)
         self.render = [0]                                 # RenderParam: NN.mdf entries switched on, oldest first
         self.render_timed = []                            # [index, seconds left] of RenderParam effects with a Duration
+        self.animal_spawns = []                           # SpawnAnimal effects not yet taken by the model:
+                                                          # dict(kind, col, row, count) (tools/creatures.py)
 
     # ---------------------------------------------------------------- conditions
     def _cond_start(self, c):
@@ -308,6 +310,13 @@ class LevelSchedule:
             return
         if name == 'RenderParam' and 'index' in e:
             self._render_param(e['index'], e['on'], e.get('duration', -1.0))
+            return
+        if name == 'SpawnAnimal' and 'species' in e:      # NbAnimals at one cell centre (dustai 0x100A75D0)
+            import creatures
+            kind = creatures.SPAWN_KIND.get(e['species'])
+            if kind is not None:
+                self.animal_spawns.append(dict(kind=kind, col=e['col'], row=e['row'], count=e['count']))
+            self._log(ss.describe_effect(e, []))
             return
         if name == 'Cinematic':                           # no cinematics here: count it as ended after its Duration
             import script_conditions

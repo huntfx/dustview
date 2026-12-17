@@ -466,3 +466,29 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+CREATURE_VTABLES = {0x10159E30: ('destroyer', 0x4D4), 0x1015B118: ('planter', 0x4C4)}   # DustAi::Destroyer / Planteur
+
+
+def creatures(p, delta=None):
+    """Live worms (destroyers) and planters (fields checked live on Story 3, 2026-12-17, tools/live_creatures.py):
+    world position copy +0x178 / +0x17C (follows the creature; cell = trunc((x + 384) x 2/3)), wander anchor
+    +0x3C0 / +0x3C4, m_maxAge +0x1D4, m_currentAge +0x1D8, m_timeSinceLastBreeding +0x24C, flags +0x4B4.
+    Class defaults (cell 0, 0) and stray matches are skipped."""
+    delta = dustai_delta(p) if delta is None else delta
+    out = []
+    for vt, (kind, size) in CREATURE_VTABLES.items():
+        for a in p.find(struct.pack('<I', vt + delta)):
+            raw = p.read(a, size)
+            if raw is None or len(raw) < size:
+                continue
+            f = lambda o: struct.unpack_from('<f', raw, o)[0]
+            col, row = struct.unpack_from('<2I', raw, 0x144)
+            d = dict(kind=kind, address=hex(a), col=col, row=row, wx=f(0x178), wy=f(0x17C), ax=f(0x3C0), ay=f(0x3C4),
+                     max_age=f(0x1D4), age=f(0x1D8), since_breed=f(0x24C), flags=struct.unpack_from('<I', raw, 0x4B4)[0])
+            if not (0 < col < 512 and 0 < row < 512 and 0 <= d['age'] < 1e5 and 0 <= d['since_breed'] < 1e5
+                    and 0 < d['max_age'] < 1e5):
+                continue
+            out.append(d)
+    return out

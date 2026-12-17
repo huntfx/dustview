@@ -192,6 +192,35 @@ VILLAGE_TAG, REPEL_WATER_TAG, REPEL_LAVA_TAG = 0x20800001, 0x20400009, 0x2040000
 PROGRESS_DIR = os.path.expanduser(r'~\Documents\Dust\DustSave')
 
 
+ANIMAL_TAGS = {b'\x20\x04\x00\x08': 'destroyer', b'\x20\x04\x00\x01': 'planter'}
+
+
+def animals(u):
+    """Worms (destroyers, entity type 0x20040008) and planters (0x20040001) in a save (2026-12-17; findings/
+    villages-villagers-creatures.md "How worms arrive"). Records of 0x2B8 / 0x2AC bytes, or 0x2D0 / 0x2C4 with every
+    field below 0x18 bytes later; the type's first hit is the class default (other sizes) and is skipped. From the type word: +0x14
+    index, +0x11C world x, y, z (col = trunc((x + 384) x 2/3)), +0x1C4 m_currentAge, +0x1C8 m_satiety,
+    +0x1DC m_hydratation, +0x1E4 m_timeSinceLastBreeding, +0x1F4 wander anchor x, y, z. Order as the class's
+    fields (Animal +0x1D8 / +0x1E0 / +0x228 / +0x24C); satiety 40-50 and hydration 30-40 match the code's
+    start values. Max age (500 s) and the breeding interval are class settings, not saved."""
+    out = []
+    for tag, kind in ANIMAL_TAGS.items():
+        i = u.find(tag)
+        while i >= 0:
+            sizes = (u32(u, i - 0x10), u32(u, i - 8)) if i >= 0x10 else None
+            if sizes in ((0x2B8, 0x2AC), (0x2D0, 0x2C4)):
+                j = i + (0x18 if sizes[0] == 0x2D0 else 0)          # the longer record has 0x18 more bytes before the position
+                x, y, z = f32(u, j + 0x11C), f32(u, j + 0x120), f32(u, j + 0x124)
+                ax, ay = f32(u, j + 0x1F4), f32(u, j + 0x1F8)
+                out.append(dict(kind=kind, index=u32(u, i + 0x14), x=x, y=y, z=z,
+                                col=int((x + 384) * 2 / 3), row=int((y + 384) * 2 / 3),
+                                age=f32(u, j + 0x1C4), satiety=f32(u, j + 0x1C8), hydration=f32(u, j + 0x1DC),
+                                since_breeding=f32(u, j + 0x1E4),
+                                anchor_col=int((ax + 384) * 2 / 3), anchor_row=int((ay + 384) * 2 / 3)))
+            i = u.find(tag, i + 1)
+    return out
+
+
 FIRE_TREE_TAG = b'\x28\x00\x00\x02'
 
 

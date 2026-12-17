@@ -936,7 +936,9 @@ class ModelSource(Source):
     name = 'python model'
 
     def __init__(self, grid, params, sources, tick=0, label='', repulsors=(), schedule=None, totems=None,
-                 fire_trees=None, water_trees=None, bang_trees=None):
+                 fire_trees=None, water_trees=None, bang_trees=None, animals=None):
+        import creatures
+        self.creatures = creatures.Creatures(animals or (), seed=1)   # worms + planters (CREATURE_STEP)
         self.fire_trees = [dict(t) for t in fire_trees] if fire_trees else []   # dustsim.fire_tree_entries
         self.water_trees = [dict(t) for t in water_trees] if water_trees else []   # dustsim.water_tree_step
         self.bang_trees = [dict(t) for t in bang_trees] if bang_trees else []   # dustsim.bang_tree_step
@@ -977,6 +979,7 @@ class ModelSource(Source):
             schedule.villages = lambda t: sum(1 for x in self.totems if x.get('built'))
             schedule.totems = lambda: self.totems    # statue conditions (script_conditions)
             schedule.fire = self._any_fire           # NoFireOnMap
+            schedule.vegetation = self._plant_count  # CheckVegetationNumberOnce (worm / planter / villager rules)
         threading.Thread(target=self._loop, daemon=True).start()
 
     GAME_RATE = 31.0                             # the game's ticks per second
@@ -1037,6 +1040,8 @@ class ModelSource(Source):
             extra = self._vegetation_tick(G_before)
             if self.plantings:                   # villages founded in the model plant their disc ring by ring
                 extra = self._village_planting(G, extra)
+            if CREATURE_STEP != 'off':           # worms and planters: arrivals from the script, then one AI update
+                extra = self._creature_step(G, extra)
             with self.lock:
                 self.G, self.tick, self.sources = G, self.tick + 1, srcs
                 self.level_sources, self.off_sources = level, off
@@ -1345,8 +1350,8 @@ class ModelSource(Source):
         plants = VEGETATION_STEP if not (VEGETATION_STEP == 'game' and self.helper_failed) else 'off (game step failed)'
         terra = TERRAFORM_STEP if not (TERRAFORM_STEP == 'game' and (self.helper_failed or self.brush_failed)) else 'model (game brush failed)'
         lab = lambda v: STEP_LABELS.get(v, v)
-        return 'water/lava/sand: %s, sources/repels: %s, waves: %s, terraforming: %s, plants: %s' % (
-            lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants))
+        return 'water/lava/sand: %s, sources/repels: %s, waves: %s, terraforming: %s, plants: %s, worms: %s' % (
+            lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants), lab(CREATURE_STEP))
 
     def _vegetation_tick(self, G):
         """One step of the game's own vegetation / fire job on the state before this tick's water step (ground,
@@ -1466,8 +1471,12 @@ class ModelSource(Source):
         placed = len(self.user_sources)
         edited = ' (%d placed, %d off, %d removed)' % (placed, len(self.off_sources), len(self.removed)) if (
             placed or self.off_sources or self.removed) else ''
-        return '%s%s | %s | %s | %d sources%s, %d repulsors%s%s' % (self.name, ' (%s)' % self.label if self.label else '', state,
-                                                                self.step_modes(), len(self.sources), edited, len(self.other_modifiers), vil, extra)
+        worms = ''
+        if self.creatures.animals or self.schedule is not None:
+            d, pl = self.creatures.counts()
+            worms = ' | worms %d, planters %d, plant cover %d' % (d, pl, self._plant_count())
+        return '%s%s | %s | %s | %d sources%s, %d repulsors%s%s%s' % (self.name, ' (%s)' % self.label if self.label else '', state,
+                                                                self.step_modes(), len(self.sources), edited, len(self.other_modifiers), vil, worms, extra)
 
     def stop(self):
         self.running = False                     # the model thread closes the vegetation helper on its way out
@@ -1533,6 +1542,38 @@ class ModelSource(Source):
         self.edit(lambda G: dustsim.village_soften(G, col, row, P))
         with self.lock:
             self.plantings = [p for p in self.plantings if (p[0], p[1]) != (col, row)] + [[col, row, 0]]
+
+    def _plant_count(self, t=None):
+        """The level script's plant cover: type 1 + type 13 cells (creatures.plant_count), kept until the plant
+        layers change (the script asks several times a tick)."""
+        ex = self.extra
+        if ex is None or len(ex) <= 6:
+            return 0
+        if self.__dict__.get('_count_of') is not ex:
+            import creatures
+            self._count = creatures.plant_count(ex[6])
+            self._count_of = ex
+        return self._count
+
+    def _creature_step(self, G, extra):
+        """Animals the level script has spawned since the last tick join, then one AI update of every worm /
+        planter (creatures.Creatures.step): digs into this tick's ground / sand (G) and plant layers (`extra`,
+        or a copy of the current ones when the plant step is off). Returns the plant layers to publish."""
+        import creatures
+        cr = self.creatures
+        sch = self.schedule
+        if sch is not None and sch.animal_spawns:
+            todo, sch.animal_spawns = sch.animal_spawns, []
+            for sp in todo:
+                cr.add(creatures.spawn(sp['kind'], sp['col'], sp['row'], sp['count'], cr.rng))
+        if not cr.animals:
+            return extra
+        if extra is None and self.extra is not None and len(self.extra) > 7:
+            extra = self.extra.copy()            # published frames keep the old layers
+        has = extra is not None and len(extra) > 7
+        if cr.step(G, extra[6] if has else None, extra[7] if has else None):
+            self._helper_holds = None            # the helper's copy of the ground is now stale
+        return extra
 
     def _village_planting(self, G, extra):
         """One ring of every village still planting (dustsim.village_plant_ring), on this tick's sand (G) and
@@ -2155,9 +2196,11 @@ def model_from_map(name, villages=None, progress='none', grid_path=None):
                                                if resumed is not None else 'restarted')) if grid_path else '')
     tu = sav.read_sav(grid_path)[1] if grid_path else u
     trees = sav_sources.fire_trees(tu)                    # Map 6: player-planted fire trees
+    import creatures, random
+    animals = creatures.from_save(sav_sources.animals(tu), random.Random(1)) if grid_path else []   # worms / planters
     ms = ModelSource(grid, galileo.fluid_params(border=border), sch.sources(), 0, label, schedule=sch,
                      totems=list(tot.values()), fire_trees=trees, water_trees=sav_sources.water_trees(tu),
-                     bang_trees=sav_sources.bang_trees(tu))
+                     bang_trees=sav_sources.bang_trees(tu), animals=animals)
     ms.progress_note = note
     ms.level_name = name
     if villages is not None:                     # an explicit --villages schedule overrides the totem count
@@ -2197,6 +2240,9 @@ TERRAFORM_STEP = 'game'       # the level script's TerraForming brushes: 'off' |
 VEGETATION_STEP = 'model'     # 'off' | 'game' (the game's own vegetation / fire step via the helper) | 'model'
                               # (ganja_step / ganja_step_nb, our re-implementation, exact against the DLL) | 'gpu'
                               # (the same as CUDA kernels, tools/ganja_gpu.py, bit-identical to 'model')
+CREATURE_STEP = 'model'       # worms (destroyers) and planters: 'off' | 'model' (tools/creatures.py: the script's
+                              # SpawnAnimal once the plant count is reached, animals from saves / the live game,
+                              # walking, digging / planting, breeding under the cap of 10, death; walk approximate)
 STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model', 'gpu': 'model on the GPU'}
 
 
@@ -3488,10 +3534,17 @@ class App:
                 btrees = live_generators.bang_trees(self.src.p)
             except Exception:
                 pass
+        animals = []                                     # worms / planters where they are now
+        if getattr(self.src, 'p', None) is not None:
+            try:
+                import creatures, random
+                animals = creatures.from_live(live_generators.creatures(self.src.p), random.Random(1))
+            except Exception as e:
+                print('live worms not read:', e, flush=True)
         peak = getattr(self.src, 'bar_peak', None)       # the game's music bar (LiveGame._poll_bar)
         self.src = ModelSource(fr.grid, fr.params, self.current_sources(), fr.tick, 'from live tick %d' % fr.tick,
                                live_repulsors(self.src), totems=getattr(self.src, 'totems', None), fire_trees=trees,
-                               water_trees=wtrees, bang_trees=btrees)
+                               water_trees=wtrees, bang_trees=btrees, animals=animals)
         if peak is not None:                     # village peak pushes in phase with the game's music bar
             vr = self.src.__dict__.setdefault('village_repels', dustsim.VillageRepels(self.src.GAME_RATE))
             vr.sync_bar(peak - 1)                # entries(tick) makes the state of tick + 1
@@ -3866,6 +3919,19 @@ class App:
                 colour = ((255, 255, 255) if st == 'exploding' else (255, 120, 0) if st == 'adult' and t.get('danger')
                           else (230, 200, 40) if st == 'adult' else (130, 130, 130))
                 dr.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], outline=colour)
+        crs = getattr(self.src, 'creatures', None) if self.overlay else None
+        if crs is not None and crs.animals:      # worms: pink dot, planters: green dot, dying: grey
+            dr = ImageDraw.Draw(img)
+            r = max(2.0, 1.5 * self.scale)
+            for a in list(crs.animals):
+                col, row = int(a['x']), int(a['y'])
+                if not (0 <= col < N and 0 <= row < N):
+                    continue
+                y, x = self.cell_to_disp[row, col]
+                cx, cy = self.to_px(y, x)
+                colour = (140, 140, 140) if a['dying'] is not None else (
+                    (235, 120, 170) if a['kind'] == 'destroyer' else (90, 220, 90))
+                dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=colour, outline=(40, 20, 30))
         now = time.time()
         for c, rw, t0 in getattr(self.src, 'blasts', []) if self.overlay else []:   # craters of the last 3 s
             if now - t0 < 3:
@@ -4105,6 +4171,8 @@ def main():
                     help="water / lava / sand step at start (Model tab): model = CPU, gpu = CUDA (dustsim_gpu)")
     ap.add_argument('--plants', choices=('off', 'game', 'model', 'gpu'),
                     help="vegetation / fire step at start (Model tab): model = CPU, gpu = CUDA (ganja_gpu)")
+    ap.add_argument('--worms', choices=('off', 'model'),
+                    help='worms / planters at start (Model tab): model = tools/creatures.py')
     ap.add_argument('--speed', type=int, choices=(0, 1, 2, 4), help='with --model: start at this model speed (0 = as fast as possible)')
     ap.add_argument('--quit-after', type=float, metavar='S', help='close the window after S seconds (for timing runs)')
     a = ap.parse_args()
@@ -4118,6 +4186,9 @@ def main():
             sys.exit('--plants gpu: ' + gpu_status())
         global VEGETATION_STEP
         VEGETATION_STEP = a.plants
+    if a.worms:
+        global CREATURE_STEP
+        CREATURE_STEP = a.worms
     root = tk.Tk()
     import level_schedule
     vil = level_schedule.parse_villages(a.villages) if a.villages else None

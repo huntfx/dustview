@@ -109,7 +109,8 @@ class ControlPanel:
                                      ('SOURCE_STEP', 'Sources / repels', ('off', 'game', 'model')),
                                      ('WAVE_STEP', 'Waves / tide', ('off', 'model')),
                                      ('TERRAFORM_STEP', 'Terraforming', ('off', 'game', 'model')),
-                                     ('VEGETATION_STEP', 'Vegetation / fire', ('off', 'game', 'model', 'gpu'))):
+                                     ('VEGETATION_STEP', 'Vegetation / fire', ('off', 'game', 'model', 'gpu')),
+                                     ('CREATURE_STEP', 'Worms / planters', ('off', 'model'))):
             row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
             ttk.Label(row, text=label, width=17).pack(side='left')
             var = self.step_vars[attr] = tk.StringVar(value=getattr(dustview, attr))
@@ -134,7 +135,12 @@ class ControlPanel:
                             "and village repels. Waves / tide = the level script's edge waves and sea level "
                             "(Disabled keeps the current level). Terraforming = the script's TerraForming "
                             "events (ground raised / lowered by a brush over time, e.g. Story 1's sea swell); "
-                            "its Model is approximate (brush texture sampling not exact). Painting works whatever is chosen.",
+                            "its Model is approximate (brush texture sampling not exact). Worms / planters = the creatures "
+                            "(pink / green dots): they arrive when the level script spawns them (once enough plant cover has "
+                            "grown) or come with a save / the live game, dig sand and clear plants (worms) or plant "
+                            "(planters), breed up to 10 in all and die after 500 s, in deep water, lava or fire; their "
+                            "paths are random, so they match the game only on average. Disabled freezes them in place. "
+                            "Painting works whatever is chosen.",
                   wraplength=250, foreground='#666').pack(fill='x', pady=(4, 0))
         box = self._section('Villages (or click a totem on the map)', tab_model)
         self.totem_frame = ttk.Frame(box); self.totem_frame.pack(fill='x')
