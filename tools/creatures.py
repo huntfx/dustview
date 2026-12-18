@@ -34,11 +34,31 @@ findings/water-lava-sim.md "Worms". What is exact and what is approximated:
       random wander step whose turn angle comes from the engine's shared random generator (not read), so the
       paths here only match on average: a random heading jitter (WANDER_TURN), pulled back towards the
       anchor beyond the wander radius (13.3 cells), plus separation from close neighbours;
-    - a new walk (new anchor at the current spot) after 20-55 s (live: 36 anchor changes, median 37 s);
+    - fleeing (worms only, brain check priority 9): while a villager (here: a village's wanderer, the only
+      villagers simulated) is within 7 units, the worm runs straight away from the centroid of those within range
+      at m_runningSpeed 10 units/s, still digging (the game's flee steering 0x10023390 was not followed);
+    - rage: the plant share is the type 9 / 10 cells within m_perceptionRadius (a disc of 6.7 cells) / 169,
+      recomputed every 11th AI update (every 6th while raging), as the game's plant sensor; the back-to-centre
+      go-to runs at walking speed (its speed mode was not read); the spiral turns anticlockwise (not read);
     - the drowning depth: bilinear over the 4 cells around the point (the game: 2 x 2 corner means and a
       triangle plane, findings "Death").
-  not modelled: rage (worms among trees run instead of digging; what it does to the trees is not read),
-  fleeing from villagers (villagers are not simulated), the sphere's attract power, behaviour 0x07.
+    - the anchor (wander centre): the game's walk-and-dig never ends by itself (read 2026-12-18), so the anchor moves
+      only when another behaviour interrupted the walk: after a swim, a flee, a rage or breeding (until 2026-12-18
+      the model started a new walk every 20-55 s, fitted to the live log's median of 37 s between anchor changes;
+      that log came from Story 3 with villages near the worms, where fleeing restarts the walk often).
+  also exact (dustai, read 2026-12-18, not checked live):
+    - rage (priority 6, worms and planters): when more than half (m_vegetationProportionTriggeringRage 0.5) of the
+      share above is trees, a spiral run around the spot where it started: a point circles that spot at 0.98 x
+      1.2 x m_runningSpeed and moves out at 0.02 x 1.2 x m_runningSpeed units/s; the animal runs after it; at
+      m_vegetationAreaToDestroyRadius 20 units (~83 s) it goes back to the centre. No digging, planting or plant
+      change while raging (findings "Rage");
+    - worms remove villagers within m_fDestroyRadius 2 units on every frame they dig (walking or fleeing), with no
+      death (findings "Worms remove buildings and villagers"). The village replaces a lost villager (one per
+      10 s); here a lost wanderer comes back at its village after 1 + a random 0..10 s (the village's spawn timer
+      phase is not modelled).
+  not modelled: village buildings (the model has none, so the worms' knocking down of buildings within 2 units is
+  left out), fleeing from the villagers who are not wanderers (not simulated), the threat list +0x458, the sphere's
+  attract power, behaviour 0x07.
 
 Villagers who plant (Wanderers, 2026-12-18): villagers are not simulated, only the ones that change the plants.
 Once the level script's SpecieHumanMustModifyVegetation has fired, a villager whose current behaviour is 0x31
@@ -52,8 +72,10 @@ fleeing), straight-line walks that give up on water deeper than 1 or lava (the g
 starting at the village.
 
 An animal is a dict: kind ('destroyer' / 'planter'), x, y (cell units: cell = int(x), centre = c + 0.5),
-heading (radians), vx, vy, ax, ay (anchor), walk (seconds left of this walk), age, since (time since last
-breeding), dying (seconds left, or None), prev (col, row) of the previous update, why (cause of death).
+heading (radians), vx, vy, ax, ay (anchor), walk (unused since 2026-12-18), age, since (time since last
+breeding), dying (seconds left, or None), prev (col, row) of the previous update, why (cause of death); set while
+running: swim (seconds swimming, -1 = drowning), mode (None = walk, 'flee', 'rage'), rage (spiral state), share
+(tree share from the last plant-sensor query), sense (updates since that query).
 """
 import math, random
 import numpy as np
@@ -77,6 +99,14 @@ SEPARATION_FACTOR = 7.0                    # m_separationFactor
 CAP = 10                                   # VGD_0.ai m_nbMaxAnimals: planters + destroyers
 DYING_TIME = 4.0                           # live: gone ~4 s after age 500
 WATER_MAX = 7.0                            # m_waterThresholdMax
+RUN = {'destroyer': 10.0, 'planter': 6.0}   # m_runningSpeed, units/s
+FLEE_RADIUS = 7.0 / UNITS_PER_CELL         # m_InterSpecieTolerance: villagers (0x20080001) within 7 units, in cells
+DESTROY_RADIUS = 2.0 / UNITS_PER_CELL      # m_fDestroyRadius: villagers / buildings removed while digging
+RAGE_SHARE = 0.5                           # m_vegetationProportionTriggeringRage
+RAGE_RADIUS = 20.0 / UNITS_PER_CELL        # m_vegetationAreaToDestroyRadius, in cells
+RAGE_FACTOR = 1.2                          # rage runs at m_runningSpeed x 1.2
+RAGE_AROUND, RAGE_OUT = 0.98, 0.02         # the spiral point's speed around / away from the centre (x rage speed)
+SENSE_EVERY, SENSE_EVERY_RAGE = 11, 6      # the plant sensor queries every 11th AI update, every 6th while raging
 TURN_RATE = math.pi                        # m_walkingRotationSpeed 180 deg/s
 SENSOR = 2                                 # grid sensor reach: 3 units x 2/3 = 2 rings of cells
 SLOPE_MAX = 2.0                            # min(|m_navigationTerrainSlopeMin/MaxThreshold|): height per world unit
@@ -84,7 +114,6 @@ BLOCKING = (9, 10)                         # plant types whose species has m_hum
 REPULSION = 2.0                            # m_repulsionFactor
 BLEND = 0.2                                # new velocity blended in per frame
 WANDER_TURN = math.radians(15)             # approximation: random heading change per frame, uniform +-
-WALK_TIME = (20.0, 55.0)                   # approximation: seconds per walk (live median 37 s between anchors)
 DIG_DEPTH = 0.02                           # m_fDestroyDeepth (per AI update, not per second)
 PLUS = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))   # radius trunc(2 x 2/3) = 1
 LO, HI = 33, 478                           # cells the AI edits / walks on
@@ -106,7 +135,7 @@ def new_animal(kind, x, y, rng, age=None, since=None, anchor=None):
     h = rng.uniform(-math.pi, math.pi)
     ax, ay = anchor if anchor is not None else (x, y)
     return dict(kind=kind, x=float(x), y=float(y), heading=h, vx=0.0, vy=0.0, ax=float(ax), ay=float(ay),
-                walk=rng.uniform(*WALK_TIME), age=rng.uniform(0, RANDOM_AGE) if age is None else float(age),
+                walk=0.0, age=rng.uniform(0, RANDOM_AGE) if age is None else float(age),
                 since=rng.uniform(0, RANDOM_SINCE) if since is None else float(since), dying=None,
                 prev=(int(x), int(y)), why=None)
 
@@ -288,6 +317,59 @@ def _steer(a, others, rng, dt, W=None, T=None, c6=None):
     return h + max(-lim, min(lim, turn))
 
 
+def tree_share(col, row, c6):
+    """The rage check's plant share (dustai 0x10050DD0): plant cells within m_perceptionRadius (10 units = 6.7 cells,
+    between cell centres) whose species has m_humansBlockingFactor < 1, i.e. types 9 / 10, divided by 13 x 13."""
+    R = int(PERCEPTION)
+    r0, r1, c0, c1 = max(row - R, 0), min(row + R, 511), max(col - R, 0), min(col + R, 511)
+    t = np.asarray(c6[r0:r1 + 1, c0:c1 + 1], np.uint32) & 15
+    yy, xx = np.mgrid[r0 - row:r1 - row + 1, c0 - col:c1 - col + 1]
+    inside = yy * yy + xx * xx <= PERCEPTION * PERCEPTION
+    return int(np.count_nonzero(inside & ((t == 9) | (t == 10)))) / 169.0
+
+
+def _restart_walk(a):
+    """The default walk-and-dig starts again: its wander state's enter stores the current spot as the anchor."""
+    a['mode'] = None
+    a['rage'] = None
+    a['ax'], a['ay'] = a['x'], a['y']
+
+
+def _go(a, tx, ty, speed, dt):
+    """Move straight towards (tx, ty) at `speed` cells/s (moves outside 33..478 refused). Returns the distance left."""
+    dx, dy = tx - a['x'], ty - a['y']
+    d = math.hypot(dx, dy)
+    if d > 1e-9:
+        s = min(speed * dt, d)
+        nx, ny = a['x'] + dx / d * s, a['y'] + dy / d * s
+        a['heading'] = math.atan2(dy, dx)
+        a['vx'], a['vy'] = dx / d * speed, dy / d * speed
+        if LO <= nx < HI + 1 and LO <= ny < HI + 1:
+            a['x'], a['y'] = nx, ny
+            d -= s
+    return d
+
+
+def _rage(a, dt):
+    """One frame of rage (behaviour 0x27; dustai 0x10021490 / 0x10021350, then the go-to 0x10026320): the spiral
+    point circles the centre and moves out, the animal runs after it; past RAGE_RADIUS it walks back to the centre.
+    Returns True when the rage is over."""
+    r = a['rage']
+    speed = RUN[a['kind']] * RAGE_FACTOR / UNITS_PER_CELL
+    if r['phase'] == 'spiral':
+        dx, dy = r['px'] - r['cx'], r['py'] - r['cy']
+        d = math.hypot(dx, dy)
+        ang = math.atan2(dy, dx) + RAGE_AROUND * speed * dt / max(d, 1e-6)   # arc length 0.98 x speed x dt
+        d += RAGE_OUT * speed * dt
+        r['px'] = min(max(r['cx'] + d * math.cos(ang), LO), HI + 0.999)
+        r['py'] = min(max(r['cy'] + d * math.sin(ang), LO), HI + 0.999)
+        _go(a, r['px'], r['py'], speed, dt)
+        if d >= RAGE_RADIUS:
+            r['phase'] = 'back'
+        return False
+    return _go(a, r['cx'], r['cy'], KINDS[a['kind']]['walk'] / UNITS_PER_CELL, dt) <= ARRIVE
+
+
 class Creatures:
     """The animals of one model run, stepped once per simulation tick."""
 
@@ -298,6 +380,14 @@ class Creatures:
         self.last_death = None             # (kind, why, age)
         self.causes = {}                   # deaths by cause ('age', 'lava', 'drowned', 'fire')
         self.swims = 0                     # swims started (water deeper than 7 at the animal's point)
+        self.rages = 0                     # rages started (trees on more than half the area around)
+        self.flees = 0                     # flees started (a villager within 7 units)
+        self.villagers_removed = 0         # villagers a digging worm came within 2 units of
+
+    def modes(self):
+        """(raging, fleeing) animals alive now."""
+        alive = [a for a in self.animals if a['dying'] is None]
+        return (sum(1 for a in alive if a.get('mode') == 'rage'), sum(1 for a in alive if a.get('mode') == 'flee'))
 
     def add(self, animals):
         self.animals = self.animals + list(animals)
@@ -306,10 +396,12 @@ class Creatures:
         alive = [a for a in self.animals if a['dying'] is None]
         return (sum(1 for a in alive if a['kind'] == 'destroyer'), sum(1 for a in alive if a['kind'] == 'planter'))
 
-    def step(self, G, c6, c7, dt=DT):
-        """One AI update: ages, deaths, breeding, movement, then the digs / planting written into G (T, soft,
-        W) and the plant layers c6 / c7 (in place; c6 / c7 may be None, then plants are neither read nor
-        written). Returns True if any cell changed."""
+    def step(self, G, c6, c7, dt=DT, villagers=None):
+        """One AI update: ages, deaths, swims, flees, rages, breeding, movement, then the digs / planting written
+        into G (T, soft, W) and the plant layers c6 / c7 (in place; c6 / c7 may be None, then plants are neither
+        read nor written). villagers: dicts with x, y in cells (Wanderers.walkers()); worms flee them and set
+        'removed' on those they dig next to. Returns True if any cell changed."""
+        villagers = [w for w in (villagers or ()) if not w.get('removed')]
         rng = self.rng
         animals = self.animals
         W = G['W']
@@ -342,11 +434,12 @@ class Creatures:
             # (0x100295C0) ends it at depth <= 2 or on a dry cell, or flags a drowning after 20 s
             if a.get('swim') is None and W[row, col] > 0 and _depth(W, a['x'], a['y']) > WATER_MAX:
                 a['swim'] = 0.0
+                a['mode'] = a['rage'] = None   # priority 12 replaces a flee or rage
                 self.swims += 1
             if a.get('swim') is not None:
                 if W[row, col] <= 0 or _depth(W, a['x'], a['y']) <= SWIM_END:
                     a['swim'] = None
-                    a['walk'] = 0.0        # the default walk-and-dig starts again: new anchor
+                    _restart_walk(a)       # the default walk-and-dig starts again: new anchor
                 elif a['swim'] > SWIM_TIME:
                     a['swim'] = -1.0       # drowning flag: the next death check kills
                 else:
@@ -354,36 +447,73 @@ class Creatures:
                     a['swim'] += dt
                     a['prev'] = (int(a['x']), int(a['y']))
                     continue               # no breeding, walking or digging while swimming
-            near = [b for b in alive if b is not a and b['kind'] == a['kind']
-                    and (b['x'] - a['x']) ** 2 + (b['y'] - a['y']) ** 2 <= PERCEPTION * PERCEPTION]
-            every = BREED_EVERY * (CROWD_FACTOR if len(near) > 1 else 1.0)
-            if allowed and a['since'] > every:
-                born.append(new_animal(a['kind'], a['x'], a['y'], rng))
-                born[-1]['heading'] = a['heading']
-                a['since'] = 0.0
-                self.births += 1
-            # walk
             spec = KINDS[a['kind']]
-            a['walk'] -= dt
-            if a['walk'] <= 0:             # a new walk behaviour: the anchor moves to where it stands
-                a['ax'], a['ay'], a['walk'] = a['x'], a['y'], rng.uniform(*WALK_TIME)
-            a['heading'] = _steer(a, alive, rng, dt, W, G['T'], c6)
-            v = spec['walk'] / UNITS_PER_CELL
-            a['vx'] += BLEND * (v * math.cos(a['heading']) - a['vx'])
-            a['vy'] += BLEND * (v * math.sin(a['heading']) - a['vy'])
-            nx, ny = a['x'] + a['vx'] * dt, a['y'] + a['vy'] * dt
-            if LO <= nx < HI + 1 and LO <= ny < HI + 1:
-                a['x'], a['y'] = nx, ny
-            else:                          # the game refuses the move; turn round so it does not stick
-                a['heading'] += math.pi
-                a['vx'] = a['vy'] = 0.0
-            # dig / plant
-            if spec['dig']:                # around the cell stored at the previous update, then store this one
-                pc, pr = a['prev']
-                dig.update((pc + dc, pr + dr) for dc, dr in PLUS)
+            mode = a.get('mode')
+            # flee (priority 9, destroyers only): one frame at a time (m_fFleeTimer 0), so it lasts while a
+            # villager is within 7 units; when it stops, the walk starts again with a new anchor
+            threats = [w for w in villagers if (w['x'] - a['x']) ** 2 + (w['y'] - a['y']) ** 2
+                       <= FLEE_RADIUS * FLEE_RADIUS] if a['kind'] == 'destroyer' else []
+            if threats:
+                if mode != 'flee':
+                    a['mode'], a['rage'] = 'flee', None
+                    self.flees += 1
+            elif mode == 'flee':
+                _restart_walk(a)
+            # rage (priority 6): the plant sensor refreshes the tree share every 11th update (6th while raging)
+            a['sense'] = a.get('sense', 0) + 1
+            if c6 is not None and a['sense'] >= (SENSE_EVERY_RAGE if a.get('mode') == 'rage' else SENSE_EVERY):
+                a['sense'] = 0
+                a['share'] = tree_share(col, row, c6)
+            if a.get('mode') is None and a.get('share', 0.0) > RAGE_SHARE:
+                a['mode'] = 'rage'
+                a['rage'] = dict(cx=a['x'], cy=a['y'], px=a['x'] + 0.01 / UNITS_PER_CELL, py=a['y'], phase='spiral')
+                self.rages += 1
+            # breeding (priority 3): only from the default walk; the walk then starts again (new anchor)
+            mode = a.get('mode')
+            if mode is None and allowed:
+                near = [b for b in alive if b is not a and b['kind'] == a['kind']
+                        and (b['x'] - a['x']) ** 2 + (b['y'] - a['y']) ** 2 <= PERCEPTION * PERCEPTION]
+                every = BREED_EVERY * (CROWD_FACTOR if len(near) > 1 else 1.0)
+                if a['since'] > every:
+                    born.append(new_animal(a['kind'], a['x'], a['y'], rng))
+                    born[-1]['heading'] = a['heading']
+                    a['since'] = 0.0
+                    self.births += 1
+                    _restart_walk(a)
+            # move
+            if mode == 'rage':
+                if _rage(a, dt):
+                    _restart_walk(a)
+            else:
+                if mode == 'flee':         # away from the villagers in range, at running speed
+                    dx = a['x'] - sum(w['x'] for w in threats) / len(threats)
+                    dy = a['y'] - sum(w['y'] for w in threats) / len(threats)
+                    a['heading'] = math.atan2(dy, dx) if (dx or dy) else a['heading'] + math.pi
+                    v = RUN[a['kind']] / UNITS_PER_CELL
+                else:                      # the default walk around the anchor
+                    a['heading'] = _steer(a, alive, rng, dt, W, G['T'], c6)
+                    v = spec['walk'] / UNITS_PER_CELL
+                a['vx'] += BLEND * (v * math.cos(a['heading']) - a['vx'])
+                a['vy'] += BLEND * (v * math.sin(a['heading']) - a['vy'])
+                nx, ny = a['x'] + a['vx'] * dt, a['y'] + a['vy'] * dt
+                if LO <= nx < HI + 1 and LO <= ny < HI + 1:
+                    a['x'], a['y'] = nx, ny
+                else:                      # the game refuses the move; turn round so it does not stick
+                    a['heading'] += math.pi
+                    a['vx'] = a['vy'] = 0.0
+            # dig / plant: walking and fleeing worms dig, walking planters plant; nothing while raging
             cell = (int(a['x']), int(a['y']))
-            if spec['plant'] and cell != a['prev']:
-                plant.update((cell[0] + dc, cell[1] + dr) for dc, dr in PLUS)
+            if mode != 'rage':
+                if spec['dig']:            # around the cell stored at the previous update, then store this one
+                    pc, pr = a['prev']
+                    dig.update((pc + dc, pr + dr) for dc, dr in PLUS)
+                    for w in villagers:    # then villagers within 2 units are removed (0x10061C70)
+                        if not w.get('removed') and (w['x'] - a['x']) ** 2 + (w['y'] - a['y']) ** 2 \
+                                <= DESTROY_RADIUS * DESTROY_RADIUS:
+                            w['removed'] = True
+                            self.villagers_removed += 1
+                if spec['plant'] and mode is None and cell != a['prev']:
+                    plant.update((cell[0] + dc, cell[1] + dr) for dc, dr in PLUS)
             a['prev'] = cell
         gone = [a for a in animals if a['dying'] is not None and a['dying'] <= 0]
         self.animals = [a for a in animals if not (a['dying'] is not None and a['dying'] <= 0)] + born
@@ -420,6 +550,8 @@ ARRIVE = 0.75 / UNITS_PER_CELL             # go-to TargetDistance 0.75 units
 WADE_MAX = 1.0                             # m_navigationWaterHeightMaxThreshold (approximation of the path finder)
 PLANT_INIT, PLANT_FINAL = 1, 5             # SpecieHumanMustModifyVegetation vegetationTypeInit / Final
 PLANT_DISC = int(9.0 * 2 / 3)              # trunc(transformationRadius 9 x 2/3) = 6 cells
+RESPAWN = (1.0, 11.0)                      # a lost wanderer's replacement: MinTimeBetweenHumanSpawning 10 s (timer
+                                           # phase not modelled) + 1 s before a newborn starts behaviours
 
 
 class Wanderers:
@@ -430,6 +562,8 @@ class Wanderers:
         self.rng = random.Random(seed)
         self.by_village = {}               # (col, row) -> list of dict(x, y, tx, ty, wait)
         self.discs = 0                     # discs painted so far
+        self.respawn = {}                  # (col, row) -> seconds until each lost wanderer's replacement
+        self.lost = 0                      # wanderers removed by worms
 
     def walkers(self):
         return [w for ws in self.by_village.values() for w in ws]
@@ -454,6 +588,22 @@ class Wanderers:
         for k in list(self.by_village):
             if k not in keep:
                 del self.by_village[k]
+                self.respawn.pop(k, None)
+        for k, ws in self.by_village.items():   # wanderers a worm removed (Creatures.step): replaced from the village
+            gone = [w for w in ws if w.get('removed')]
+            if gone:
+                self.by_village[k] = [w for w in ws if not w.get('removed')]
+                self.respawn.setdefault(k, []).extend(self.rng.uniform(*RESPAWN) for _ in gone)
+                self.lost += len(gone)
+            left = []
+            for t in self.respawn.get(k, ()):
+                t -= dt
+                if t <= 0:
+                    self.by_village[k].append(dict(x=k[0] + 0.5, y=k[1] + 0.5, tx=k[0] + 0.5, ty=k[1] + 0.5, wait=0.0))
+                else:
+                    left.append(t)
+            if k in self.respawn:
+                self.respawn[k] = left
         for k in keep:
             if k not in self.by_village:   # new village: its wanderers start at the totem
                 self.by_village[k] = [dict(x=k[0] + 0.5, y=k[1] + 0.5, tx=k[0] + 0.5, ty=k[1] + 0.5, wait=0.0)

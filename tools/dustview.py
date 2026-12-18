@@ -1476,8 +1476,10 @@ class ModelSource(Source):
         if self.creatures.animals or self.schedule is not None:
             d, pl = self.creatures.counts()
             wn = self.wanderers
-            worms = ' | worms %d, planters %d, plant cover %d, wanderers %d%s' % (
-                d, pl, self._plant_count(), len(wn.walkers()),
+            rg, fl = self.creatures.modes()
+            worms = ' | worms %d, planters %d%s, plant cover %d, wanderers %d%s%s' % (
+                d, pl, (' (raging %d, fleeing %d)' % (rg, fl)) if (rg or fl) else '', self._plant_count(),
+                len(wn.walkers()), (' (%d lost to worms)' % wn.lost) if wn.lost else '',
                 (' (planting type 5, %d discs)' % wn.discs) if (self.schedule is not None and self.schedule.villagers_plant) else '')
         return '%s%s | %s | %s | %d sources%s, %d repulsors%s%s%s' % (self.name, ' (%s)' % self.label if self.label else '', state,
                                                                 self.step_modes(), len(self.sources), edited, len(self.other_modifiers), vil, worms, extra)
@@ -1577,7 +1579,7 @@ class ModelSource(Source):
         if extra is None and self.extra is not None and len(self.extra) > 7:
             extra = self.extra.copy()            # published frames keep the old layers
         has = extra is not None and len(extra) > 7
-        if cr.animals and cr.step(G, extra[6] if has else None, extra[7] if has else None):
+        if cr.animals and cr.step(G, extra[6] if has else None, extra[7] if has else None, villagers=wn.walkers()):
             self._helper_holds = None            # the helper's copy of the ground is now stale
         planting = sch is not None and sch.villagers_plant   # script's SpecieHumanMustModifyVegetation
         wn.step(villages, G, extra[6] if has else None, extra[7] if has else None, planting)
@@ -3929,7 +3931,8 @@ class App:
                           else (230, 200, 40) if st == 'adult' else (130, 130, 130))
                 dr.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], outline=colour)
         crs = getattr(self.src, 'creatures', None) if self.overlay else None
-        if crs is not None and crs.animals:      # worms: pink dot, planters: green dot, dying: grey
+        if crs is not None and crs.animals:      # worms: pink dot, planters: green dot, dying: grey, raging: orange,
+                                                 # fleeing: yellow
             dr = ImageDraw.Draw(img)
             r = max(2.0, 1.5 * self.scale)
             for a in list(crs.animals):
@@ -3938,7 +3941,8 @@ class App:
                     continue
                 y, x = self.cell_to_disp[row, col]
                 cx, cy = self.to_px(y, x)
-                colour = (140, 140, 140) if a['dying'] is not None else (
+                colour = (140, 140, 140) if a['dying'] is not None else (255, 150, 30) if a.get('mode') == 'rage' else (
+                    (250, 235, 80) if a.get('mode') == 'flee' else
                     (235, 120, 170) if a['kind'] == 'destroyer' else (90, 220, 90))
                 dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=colour, outline=(40, 20, 30))
         wns = getattr(self.src, 'wanderers', None) if self.overlay else None
