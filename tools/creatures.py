@@ -18,10 +18,14 @@ findings/water-lava-sim.md "Worms". What is exact and what is approximated:
       (ground drops with it, never into rock) and its plants (cells 33..478 only; two worms on one cell in
       one frame dig once: the game's lists set values); the planter: each time its cell changes, the plus
       around it gets plant type 13 (no sand check).
+    - what the animal steers away from (its grid sensor, dustai 0x100C4C30 / 0x100C2DA0, read 2026-12-18): the
+      cells of the 5 x 5 square around it (not its own) with water above 7, any lava, a tree (plant type 9 / 10,
+      m_humansBlockingFactor 0) or a slope |ground difference| / distance (world units) above 2.
   approximated:
-    - keeping out of deep water: the animal's grid sensor (3 units) is set up with its water limit 7 and a slope
-      limit 2 and the steering is repelled by the cells it lists; the sensor's own test was not read, so here
-      cells within 2 cells holding water deeper than 7 push it away (slopes not used);
+    - steering forces as in the game's flocking sum (0x100D6150, read 2026-12-18): obstacles = m_repulsionFactor 2
+      x the unit vector from the listed cells' centroid, separation = m_separationFactor 7 x the clamped sum of
+      (1 - d / 12 units) x unit vectors; cohesion / alignment (0.25 each) left out; the result only sets the
+      direction the animal turns to;
     - the walk: the game steers with boids flocking (separation / cohesion / alignment) and otherwise a
       random wander step whose turn angle comes from the engine's shared random generator (not read), so the
       paths here only match on average: a random heading jitter (WANDER_TURN), pulled back towards the
@@ -31,6 +35,17 @@ findings/water-lava-sim.md "Worms". What is exact and what is approximated:
       triangle plane, findings "Death").
   not modelled: rage (worms among trees run instead of digging; what it does to the trees is not read),
   fleeing from villagers (villagers are not simulated), the sphere's attract power, behaviour 0x07.
+
+Villagers who plant (Wanderers, 2026-12-18): villagers are not simulated, only the ones that change the plants.
+Once the level script's SpecieHumanMustModifyVegetation has fired, a villager whose current behaviour is 0x31
+(wander) and who stands on a type-1 cell turns a disc of radius trunc(9 x 2/3) = 6 into type 5 every AI frame
+(dustai 0x10033EA0). Only a village's wanderers (role 1: at most 3, m_maxNbWander) wander, each walking
+(2 units/s) to a random point at a uniform random distance up to m_wanderRadius 100 units (~67 cells) and a
+random angle from the village, then choosing again (dustai 0x10046B60 / 0x100730D0; findings
+"Villager roles"). Approximated: always 3 wanderers per village (the game: 2 among the first 6 villagers,
+3 from the 7th, by m_wanderRatio 0.3), all the time (the game interrupts wandering for rituals, powers,
+fleeing), straight-line walks that give up on water deeper than 1 or lava (the game uses its path finder),
+starting at the village.
 
 An animal is a dict: kind ('destroyer' / 'planter'), x, y (cell units: cell = int(x), centre = c + 0.5),
 heading (radians), vx, vy, ax, ay (anchor), walk (seconds left of this walk), age, since (time since last
@@ -54,11 +69,14 @@ CROWD_FACTOR = 2.0                         # m_timeBetweenBreedingsModifier, wit
 PERCEPTION = 10.0 / UNITS_PER_CELL         # m_perceptionRadius, in cells
 WANDER_RADIUS = 2 * PERCEPTION             # +0x3D8 = perception x 2 = 13.3 cells
 SEPARATION = 12.0 / UNITS_PER_CELL         # m_separationRadius, in cells
+SEPARATION_FACTOR = 7.0                    # m_separationFactor
 CAP = 10                                   # VGD_0.ai m_nbMaxAnimals: planters + destroyers
 DYING_TIME = 4.0                           # live: gone ~4 s after age 500
 WATER_MAX = 7.0                            # m_waterThresholdMax
 TURN_RATE = math.pi                        # m_walkingRotationSpeed 180 deg/s
-SENSOR = 2                                 # grid sensor reach: 3 units = 2 cells
+SENSOR = 2                                 # grid sensor reach: 3 units x 2/3 = 2 rings of cells
+SLOPE_MAX = 2.0                            # min(|m_navigationTerrainSlopeMin/MaxThreshold|): height per world unit
+BLOCKING = (9, 10)                         # plant types whose species has m_humansBlockingFactor 0 (the trees)
 REPULSION = 2.0                            # m_repulsionFactor
 BLEND = 0.2                                # new velocity blended in per frame
 WANDER_TURN = math.radians(15)             # approximation: random heading change per frame, uniform +-
@@ -132,32 +150,69 @@ def _depth(W, x, y):
     return d
 
 
-def _steer(a, others, rng, dt, W=None):
-    """New heading for a walking animal: away from deep water and neighbours if any are close, else a random
-    wander step, turned back towards the anchor once outside the wander radius (approximation of 0x10027B00)."""
+def sensed(col, row, W, T=None, c6=None):
+    """The cells the animal's grid sensor lists around cell (col, row) (dustai 0x100C4C30 / 0x100C2DA0, filter kind
+    6): rings 1 and 2 (the 5 x 5 square without its own cell), cells 33..478, listed for water above 7, else any
+    lava, else a tree (types 9 / 10), else a slope |T - T(own)| / distance above 2 (distance between cell centres
+    in world units). T = ground (component 0, sand included), c6 = plant layer; either may be None (test skipped).
+    Returns [(col, row, reason)]."""
+    out = []
+    t0 = float(T[row, col]) if T is not None else 0.0
+    for dr in range(-SENSOR, SENSOR + 1):
+        for dc in range(-SENSOR, SENSOR + 1):
+            c, r = col + dc, row + dr
+            if not (dc or dr) or not (LO <= c <= HI and LO <= r <= HI):
+                continue
+            w = W[r, c]
+            if w > WATER_MAX:
+                why = 'water'
+            elif w < 0:
+                why = 'lava'
+            elif c6 is not None and (int(c6[r, c]) & 15) in BLOCKING:
+                why = 'tree'
+            elif T is not None and abs(float(T[r, c]) - t0) > SLOPE_MAX * UNITS_PER_CELL * math.hypot(dc, dr):
+                why = 'slope'
+            else:
+                continue
+            out.append((c, r, why))
+    return out
+
+
+def _steer(a, others, rng, dt, W=None, T=None, c6=None):
+    """New heading for a walking animal: away from the cells its grid sensor lists (sensed) and from close
+    neighbours if any, else a random wander step, turned back towards the anchor once outside the wander radius
+    (approximation of 0x10027B00)."""
+    # the game's flocking sum (dustai 0x100D6150): each force a unit vector times its factor; the obstacles'
+    # force points from the centroid of the listed cells to the animal (m_repulsionFactor 2), separation adds
+    # (1 - d / R) x the unit vector away from each close neighbour, clamped to length 1 (m_separationFactor 7)
     sx = sy = 0.0
-    if W is not None:                      # the grid sensor (+0x434 / +0x438): cells within 3 units, filter kind 6
-        col, row = int(a['x']), int(a['y'])   # with m_waterThresholdMax 7 (and a slope limit 2, not modelled)
-        for dr in range(-SENSOR, SENSOR + 1):
-            for dc in range(-SENSOR, SENSOR + 1):
-                c, r = col + dc, row + dr
-                if (dc or dr) and 0 <= c < 512 and 0 <= r < 512 and W[r, c] > WATER_MAX:
-                    dx, dy = a['x'] - (c + 0.5), a['y'] - (r + 0.5)
-                    d2 = max(dx * dx + dy * dy, 0.05)
-                    sx += REPULSION * dx / d2
-                    sy += REPULSION * dy / d2
+    if W is not None:                      # the grid sensor (+0x434 / +0x438)
+        cells = sensed(int(a['x']), int(a['y']), W, T, c6)
+        if cells:
+            dx = a['x'] - (sum(c for c, _, _ in cells) / len(cells) + 0.5)
+            dy = a['y'] - (sum(r for _, r, _ in cells) / len(cells) + 0.5)
+            d = math.hypot(dx, dy)
+            if d > 1e-6:
+                sx += REPULSION * dx / d
+                sy += REPULSION * dy / d
+    px = py = 0.0
     for b in others:
         if b is a:
             continue
         dx, dy = a['x'] - b['x'], a['y'] - b['y']
-        d2 = dx * dx + dy * dy
-        if 1e-6 < d2 < SEPARATION * SEPARATION:
-            sx += dx / d2
-            sy += dy / d2
-        elif d2 <= 1e-6:                   # on the same spot (just spawned / born): push apart at random
+        d = math.hypot(dx, dy)
+        if 1e-3 < d < SEPARATION:
+            px += (1 - d / SEPARATION) * dx / d
+            py += (1 - d / SEPARATION) * dy / d
+        elif d <= 1e-3:                    # on the same spot (just spawned / born): push apart at random
             ang = rng.uniform(-math.pi, math.pi)
-            sx += math.cos(ang)
-            sy += math.sin(ang)
+            px += math.cos(ang)
+            py += math.sin(ang)
+    n = math.hypot(px, py)
+    if n > 1:
+        px, py = px / n, py / n
+    sx += SEPARATION_FACTOR * px
+    sy += SEPARATION_FACTOR * py
     h = a['heading']
     ox, oy = a['ax'] - a['x'], a['ay'] - a['y']
     if sx or sy:
@@ -179,6 +234,7 @@ class Creatures:
         self.animals = [dict(a) for a in animals]
         self.births = self.deaths = 0
         self.last_death = None             # (kind, why, age)
+        self.causes = {}                   # deaths by cause ('age', 'lava', 'drowned', 'fire')
 
     def add(self, animals):
         self.animals = self.animals + list(animals)
@@ -217,6 +273,7 @@ class Creatures:
                 a['dying'], a['why'] = DYING_TIME, why
                 self.deaths += 1
                 self.last_death = (a['kind'], why, a['age'])
+                self.causes[why] = self.causes.get(why, 0) + 1
                 continue
             near = [b for b in alive if b is not a and b['kind'] == a['kind']
                     and (b['x'] - a['x']) ** 2 + (b['y'] - a['y']) ** 2 <= PERCEPTION * PERCEPTION]
@@ -231,7 +288,7 @@ class Creatures:
             a['walk'] -= dt
             if a['walk'] <= 0:             # a new walk behaviour: the anchor moves to where it stands
                 a['ax'], a['ay'], a['walk'] = a['x'], a['y'], rng.uniform(*WALK_TIME)
-            a['heading'] = _steer(a, alive, rng, dt, W)
+            a['heading'] = _steer(a, alive, rng, dt, W, G['T'], c6)
             v = spec['walk'] / UNITS_PER_CELL
             a['vx'] += BLEND * (v * math.cos(a['heading']) - a['vx'])
             a['vy'] += BLEND * (v * math.sin(a['heading']) - a['vy'])
@@ -274,3 +331,80 @@ class Creatures:
                     c7[r, c] = 0
                     changed = True
         return changed or bool(gone) or bool(born)
+
+
+# ---------------------------------------------------------------- villagers who plant (see the module docstring)
+WANDERERS = 3                              # Village_0.ai m_maxNbWander
+VILLAGE_WANDER = 100.0 / UNITS_PER_CELL    # m_wanderRadius, in cells
+VILLAGER_WALK = 2.0 / UNITS_PER_CELL       # Human_0.ai walk speed (WalkFlag 1), cells per second
+ARRIVE = 0.75 / UNITS_PER_CELL             # go-to TargetDistance 0.75 units
+WADE_MAX = 1.0                             # m_navigationWaterHeightMaxThreshold (approximation of the path finder)
+PLANT_INIT, PLANT_FINAL = 1, 5             # SpecieHumanMustModifyVegetation vegetationTypeInit / Final
+PLANT_DISC = int(9.0 * 2 / 3)              # trunc(transformationRadius 9 x 2/3) = 6 cells
+
+
+class Wanderers:
+    """Each built village's wanderers: walk to random points around the village; once `planting` (the script's
+    SpecieHumanMustModifyVegetation), one standing on type 1 paints a type-5 disc of radius 6 each AI update."""
+
+    def __init__(self, seed=2):
+        self.rng = random.Random(seed)
+        self.by_village = {}               # (col, row) -> list of dict(x, y, tx, ty, wait)
+        self.discs = 0                     # discs painted so far
+
+    def walkers(self):
+        return [w for ws in self.by_village.values() for w in ws]
+
+    def _target(self, w, vc, vr, W):
+        """A point at a uniform random distance up to the wander radius, random angle (dustai 0x100730D0); 5 tries
+        for one inside 33..478 that is not deep water / lava, else wait a second."""
+        rng = self.rng
+        for _ in range(5):
+            d, ang = rng.uniform(0, VILLAGE_WANDER), rng.uniform(0, 2 * math.pi)
+            tx, ty = vc + 0.5 + d * math.cos(ang), vr + 0.5 + d * math.sin(ang)
+            c, r = int(tx), int(ty)
+            if LO <= c <= HI and LO <= r <= HI and 0 <= W[r, c] <= WADE_MAX:
+                w['tx'], w['ty'], w['wait'] = tx, ty, 0.0
+                return
+        w['tx'], w['ty'], w['wait'] = w['x'], w['y'], 1.0
+
+    def step(self, villages, G, c6, c7, planting, dt=DT):
+        """One AI update. villages: (col, row) of every built village. Returns True if the plants changed."""
+        W = G['W']
+        keep = {(int(c), int(r)) for c, r in villages}
+        for k in list(self.by_village):
+            if k not in keep:
+                del self.by_village[k]
+        for k in keep:
+            if k not in self.by_village:   # new village: its wanderers start at the totem
+                self.by_village[k] = [dict(x=k[0] + 0.5, y=k[1] + 0.5, tx=k[0] + 0.5, ty=k[1] + 0.5, wait=0.0)
+                                      for _ in range(WANDERERS)]
+        changed = False
+        for (vc, vr), ws in self.by_village.items():
+            for w in ws:
+                if w['wait'] > 0:
+                    w['wait'] -= dt
+                else:
+                    dx, dy = w['tx'] - w['x'], w['ty'] - w['y']
+                    d = math.hypot(dx, dy)
+                    if d <= ARRIVE:
+                        self._target(w, vc, vr, W)
+                    else:
+                        s = min(VILLAGER_WALK * dt, d)
+                        nx, ny = w['x'] + dx / d * s, w['y'] + dy / d * s
+                        c, r = int(nx), int(ny)
+                        if 0 <= W[r, c] <= WADE_MAX:
+                            w['x'], w['y'] = nx, ny
+                        else:              # blocked by water / lava: choose another point
+                            self._target(w, vc, vr, W)
+                if planting and c6 is not None:
+                    c, r = int(w['x']), int(w['y'])
+                    if (int(c6[r, c]) & 15) == PLANT_INIT:
+                        import dustsim
+                        for pc, pr in dustsim.game_disc_cells(c, r, PLANT_DISC):
+                            if LO <= pc <= HI and LO <= pr <= HI:
+                                c6[pr, pc] = np.uint32((int(c6[pr, pc]) & ~0xFF) | PLANT_FINAL)
+                                c7[pr, pc] = 0
+                        self.discs += 1
+                        changed = True
+        return changed

@@ -939,6 +939,7 @@ class ModelSource(Source):
                  fire_trees=None, water_trees=None, bang_trees=None, animals=None):
         import creatures
         self.creatures = creatures.Creatures(animals or (), seed=1)   # worms + planters (CREATURE_STEP)
+        self.wanderers = creatures.Wanderers(seed=2)   # villages' wanderers, who paint type 5 (CREATURE_STEP)
         self.fire_trees = [dict(t) for t in fire_trees] if fire_trees else []   # dustsim.fire_tree_entries
         self.water_trees = [dict(t) for t in water_trees] if water_trees else []   # dustsim.water_tree_step
         self.bang_trees = [dict(t) for t in bang_trees] if bang_trees else []   # dustsim.bang_tree_step
@@ -1474,7 +1475,10 @@ class ModelSource(Source):
         worms = ''
         if self.creatures.animals or self.schedule is not None:
             d, pl = self.creatures.counts()
-            worms = ' | worms %d, planters %d, plant cover %d' % (d, pl, self._plant_count())
+            wn = self.wanderers
+            worms = ' | worms %d, planters %d, plant cover %d, wanderers %d%s' % (
+                d, pl, self._plant_count(), len(wn.walkers()),
+                (' (planting type 5, %d discs)' % wn.discs) if (self.schedule is not None and self.schedule.villagers_plant) else '')
         return '%s%s | %s | %s | %d sources%s, %d repulsors%s%s%s' % (self.name, ' (%s)' % self.label if self.label else '', state,
                                                                 self.step_modes(), len(self.sources), edited, len(self.other_modifiers), vil, worms, extra)
 
@@ -1566,13 +1570,17 @@ class ModelSource(Source):
             todo, sch.animal_spawns = sch.animal_spawns, []
             for sp in todo:
                 cr.add(creatures.spawn(sp['kind'], sp['col'], sp['row'], sp['count'], cr.rng))
-        if not cr.animals:
+        villages = [(t['col'], t['row']) for t in self.totems if t.get('built')]
+        wn = self.wanderers
+        if not cr.animals and not villages and not wn.by_village:
             return extra
         if extra is None and self.extra is not None and len(self.extra) > 7:
             extra = self.extra.copy()            # published frames keep the old layers
         has = extra is not None and len(extra) > 7
-        if cr.step(G, extra[6] if has else None, extra[7] if has else None):
+        if cr.animals and cr.step(G, extra[6] if has else None, extra[7] if has else None):
             self._helper_holds = None            # the helper's copy of the ground is now stale
+        planting = sch is not None and sch.villagers_plant   # script's SpecieHumanMustModifyVegetation
+        wn.step(villages, G, extra[6] if has else None, extra[7] if has else None, planting)
         return extra
 
     def _village_planting(self, G, extra):
@@ -2242,7 +2250,8 @@ VEGETATION_STEP = 'model'     # 'off' | 'game' (the game's own vegetation / fire
                               # (the same as CUDA kernels, tools/ganja_gpu.py, bit-identical to 'model')
 CREATURE_STEP = 'model'       # worms (destroyers) and planters: 'off' | 'model' (tools/creatures.py: the script's
                               # SpawnAnimal once the plant count is reached, animals from saves / the live game,
-                              # walking, digging / planting, breeding under the cap of 10, death; walk approximate)
+                              # walking, digging / planting, breeding under the cap of 10, death; walk approximate;
+                              # plus each built village's wanderers, who paint type 5: creatures.Wanderers)
 STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model', 'gpu': 'model on the GPU'}
 
 
@@ -3932,6 +3941,17 @@ class App:
                 colour = (140, 140, 140) if a['dying'] is not None else (
                     (235, 120, 170) if a['kind'] == 'destroyer' else (90, 220, 90))
                 dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=colour, outline=(40, 20, 30))
+        wns = getattr(self.src, 'wanderers', None) if self.overlay else None
+        if wns is not None and wns.by_village:   # villages' wanderers (the villagers who paint type 5): white dot
+            dr = ImageDraw.Draw(img)
+            r = max(1.5, 1.0 * self.scale)
+            for w in wns.walkers():
+                col, row = int(w['x']), int(w['y'])
+                if not (0 <= col < N and 0 <= row < N):
+                    continue
+                y, x = self.cell_to_disp[row, col]
+                cx, cy = self.to_px(y, x)
+                dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(250, 250, 240), outline=(60, 50, 30))
         now = time.time()
         for c, rw, t0 in getattr(self.src, 'blasts', []) if self.overlay else []:   # craters of the last 3 s
             if now - t0 < 3:

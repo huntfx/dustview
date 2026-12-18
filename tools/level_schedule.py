@@ -175,6 +175,8 @@ class LevelSchedule:
         self.render_timed = []                            # [index, seconds left] of RenderParam effects with a Duration
         self.animal_spawns = []                           # SpawnAnimal effects not yet taken by the model:
                                                           # dict(kind, col, row, count) (tools/creatures.py)
+        self.villagers_plant = False                      # SpecieHumanMustModifyVegetation has fired: villages'
+                                                          # wanderers paint type 5 (creatures.Wanderers)
 
     # ---------------------------------------------------------------- conditions
     def _cond_start(self, c):
@@ -310,6 +312,10 @@ class LevelSchedule:
             return
         if name == 'RenderParam' and 'index' in e:
             self._render_param(e['index'], e['on'], e.get('duration', -1.0))
+            return
+        if name == 'SpecieHumanMustModifyVegetation':     # sets the villager species' flag for good (dustai
+            self.villagers_plant = True                   # 0x100A76C0); 1 -> 5 within radius 9 on every level
+            self._log('SpecieHumanMustModifyVegetation: villagers now turn type 1 into type 5 (modelled as wanderers)')
             return
         if name == 'SpawnAnimal' and 'species' in e:      # NbAnimals at one cell centre (dustai 0x100A75D0)
             import creatures
@@ -514,6 +520,9 @@ class LevelSchedule:
                 cid = script_conditions.cinematic_id(e)
                 if cid is not None:
                     self.cinematics_ended.add(cid)
+                continue
+            if name == 'SpecieHumanMustModifyVegetation':   # a flag on the villager species, kept once set
+                self.villagers_plant = True
                 continue
             if name == 'RenderParam' and 'index' in e:
                 if e.get('duration', -1) < 0:          # permanent switches: replay in firing order
