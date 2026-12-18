@@ -13,7 +13,11 @@ findings/water-lava-sim.md "Worms". What is exact and what is approximated:
     - breeding: one young at the parent's spot when time since breeding > 200 s (x 2 with more than one other
       of its kind within 10 units), only while planters + destroyers alive number under 10; every animal due
       breeds in the same frame when the cap opens (checked live: whole generations of ~10);
-    - death by drowning (water deeper than 7 at its point), lava at its cell, or its cell's plant burning;
+    - water deeper than 7 at its point starts a swim (dustai behaviour 0x0E, state 0x100295C0; read 2026-12-18):
+      towards the nearest shore cell (dry plus of 5 cells, ground <= surface + 5, within 20 rings) at 5 units/s
+      (planter 3) plus a drift of net outflow x 10, no digging / breeding; ends at depth <= 2 or a dry cell;
+      still deeper than 2 after 20 s = drowned (until 2026-12-18 the model drowned it at once at 7);
+    - death by drowning (above), lava at its cell, or its cell's plant burning;
     - the worm's dig: every AI update, a 5-cell plus around the cell of the previous update loses 0.02 sand
       (ground drops with it, never into rock) and its plants (cells 33..478 only; two worms on one cell in
       one frame dig once: the game's lists set values); the planter: each time its cell changes, the plus
@@ -84,6 +88,13 @@ WALK_TIME = (20.0, 55.0)                   # approximation: seconds per walk (li
 DIG_DEPTH = 0.02                           # m_fDestroyDeepth (per AI update, not per second)
 PLUS = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))   # radius trunc(2 x 2/3) = 1
 LO, HI = 33, 478                           # cells the AI edits / walks on
+# swimming (dustai swim state 0x100295C0, behaviour 0x0E; findings "Swimming"): SpecieCreature_H_0.ai / _A.ai
+SWIM_TIME = 20.0                           # m_swimmingTime: still in water deeper than SWIM_END after this -> drowned
+SWIM_END = 2.0                             # m_waterHeightEndingSwimming: depth at which the swim ends
+SWIM_SPEED = {'destroyer': 5.0, 'planter': 3.0}   # m_swimmingSpeed, units/s
+DRIFT = 10.0                               # net outflow (1/256 units) x 10 units/s added to the swim (0x10029664)
+SHORE_RINGS = int(30.0 * 2 / 3)            # m_groundSideDetectionDistance 30 units -> 20 rings of cells
+SHORE_HEIGHT = 5.0                         # m_groundSideDetectionMaxHeightDiff
 
 
 def cell_of_world(x):
@@ -148,6 +159,57 @@ def _depth(W, x, y):
         c, r = min(max(c0 + dc, 0), 511), min(max(r0 + dr, 0), 511)
         d += w * max(float(W[r, c]), 0.0)
     return d
+
+
+def shore(col, row, W, T):
+    """The swim target (dustai 0x10050020, grid sensor kind 0x0E, cell test 0x100C3010): the nearest cell, by square
+    rings 1..20 around (col, row), inside 33..478, that is dry (fluid exactly 0) with its 4 side neighbours dry,
+    and whose ground is at most 5 above the surface (ground + |fluid|) at (col, row). The game grows the search
+    one ring per query and keeps the first hit in its ring order; here the whole search runs at once and the
+    closest cell of the first ring with a hit is taken. Returns (col, row) or None."""
+    R = SHORE_RINGS
+    r0, r1 = max(row - R, LO), min(row + R, HI)
+    c0, c1 = max(col - R, LO), min(col + R, HI)
+    if r0 > r1 or c0 > c1:
+        return None
+    w = W[r0 - 1:r1 + 2, c0 - 1:c1 + 2]
+    dry = w == 0
+    plus = dry[1:-1, 1:-1] & dry[:-2, 1:-1] & dry[2:, 1:-1] & dry[1:-1, :-2] & dry[1:-1, 2:]
+    ref = float(T[row, col]) + abs(float(W[row, col])) + SHORE_HEIGHT
+    ok = plus & (T[r0:r1 + 1, c0:c1 + 1] <= ref)
+    if r0 <= row <= r1 and c0 <= col <= c1:
+        ok[row - r0, col - c0] = False     # rings start at 1
+    ys, xs = np.nonzero(ok)
+    if not len(ys):
+        return None
+    ring = np.maximum(np.abs(ys + r0 - row), np.abs(xs + c0 - col))
+    d2 = (ys + r0 - row) ** 2 + (xs + c0 - col) ** 2
+    i = int(np.lexsort((d2, ring))[0])
+    return int(xs[i] + c0), int(ys[i] + r0)
+
+
+def _swim(a, G, dt):
+    """One frame of the swim state (dustai 0x100295C0): towards the shore at the species' swim speed plus a drift
+    with the cell's net outflow x 10 units/s. Moves into cells outside 33..478 refused."""
+    W, T, F = G['W'], G['T'], G.get('F')
+    col, row = int(a['x']), int(a['y'])
+    vx = vy = 0.0
+    if F is not None:                      # (R - L, U - D) / 256, U = +row (dustsim.repulse_fluid)
+        vx = DRIFT * (int(F[1, row, col]) - int(F[0, row, col])) / 256.0 / UNITS_PER_CELL
+        vy = DRIFT * (int(F[2, row, col]) - int(F[3, row, col])) / 256.0 / UNITS_PER_CELL
+    tgt = shore(col, row, W, T)
+    if tgt is not None:
+        dx, dy = tgt[0] + 0.5 - a['x'], tgt[1] + 0.5 - a['y']
+        d = math.hypot(dx, dy)
+        if d > 1e-6:
+            v = SWIM_SPEED[a['kind']] / UNITS_PER_CELL
+            vx += v * dx / d
+            vy += v * dy / d
+            a['heading'] = math.atan2(dy, dx)
+    a['vx'], a['vy'] = vx, vy
+    nx, ny = a['x'] + vx * dt, a['y'] + vy * dt
+    if LO <= nx < HI + 1 and LO <= ny < HI + 1:
+        a['x'], a['y'] = nx, ny
 
 
 def sensed(col, row, W, T=None, c6=None):
@@ -235,6 +297,7 @@ class Creatures:
         self.births = self.deaths = 0
         self.last_death = None             # (kind, why, age)
         self.causes = {}                   # deaths by cause ('age', 'lava', 'drowned', 'fire')
+        self.swims = 0                     # swims started (water deeper than 7 at the animal's point)
 
     def add(self, animals):
         self.animals = self.animals + list(animals)
@@ -263,10 +326,10 @@ class Creatures:
             why = None
             if a['age'] >= MAX_AGE:
                 why = 'age'
+            elif a.get('swim') is not None and a['swim'] < 0:
+                why = 'drowned'            # the swim state set the drowning flag last frame
             elif W[row, col] < 0:
                 why = 'lava'
-            elif W[row, col] > 0 and _depth(W, a['x'], a['y']) > WATER_MAX:
-                why = 'drowned'
             elif c6 is not None and int(c6[row, col]) & 0x40:
                 why = 'fire'
             if why:
@@ -275,6 +338,22 @@ class Creatures:
                 self.last_death = (a['kind'], why, a['age'])
                 self.causes[why] = self.causes.get(why, 0) + 1
                 continue
+            # drowning check (0x10042A40, priority 12) starts the swim (behaviour 0x0E); the swim state
+            # (0x100295C0) ends it at depth <= 2 or on a dry cell, or flags a drowning after 20 s
+            if a.get('swim') is None and W[row, col] > 0 and _depth(W, a['x'], a['y']) > WATER_MAX:
+                a['swim'] = 0.0
+                self.swims += 1
+            if a.get('swim') is not None:
+                if W[row, col] <= 0 or _depth(W, a['x'], a['y']) <= SWIM_END:
+                    a['swim'] = None
+                    a['walk'] = 0.0        # the default walk-and-dig starts again: new anchor
+                elif a['swim'] > SWIM_TIME:
+                    a['swim'] = -1.0       # drowning flag: the next death check kills
+                else:
+                    _swim(a, G, dt)
+                    a['swim'] += dt
+                    a['prev'] = (int(a['x']), int(a['y']))
+                    continue               # no breeding, walking or digging while swimming
             near = [b for b in alive if b is not a and b['kind'] == a['kind']
                     and (b['x'] - a['x']) ** 2 + (b['y'] - a['y']) ** 2 <= PERCEPTION * PERCEPTION]
             every = BREED_EVERY * (CROWD_FACTOR if len(near) > 1 else 1.0)
