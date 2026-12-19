@@ -20,7 +20,8 @@ import engine_textures
 VIEW_LABELS = (('natural', 'Natural'), ('height', 'Height'), ('water depth', 'Water depth'),
                ('lava temperature', 'Lava temperature'), ('sediment', 'Sediment'), ('flow speed', 'Flow speed'),
                ('unexplained changes', 'Unexplained changes (live)'), ('engine texture', 'Engine texture:'))
-TOOL_LABELS = (('inspect', 'View (drag pans, wheel zooms; click a totem: village on / off)'), ('water', 'Water'),
+TOOL_LABELS = (('inspect', 'View (drag pans, wheel zooms; click a totem: village on / off)'),
+               ('sphere', 'Sphere (the game\'s pick up / drop)'), ('water', 'Water'),
                ('sand', 'Sand (soft ground)'), ('rock', 'Rock (hard ground)'), ('lava', 'Lava'),
                ('spring', 'Spring (water source)'), ('drain', 'Water drain'), ('vent', 'Lava vent'), ('lava drain', 'Lava drain'),
                ('totem', 'Totem (left places one with a village, right removes, middle: village on / off)'))
@@ -161,6 +162,24 @@ class ControlPanel:
                             '(placed or the level\'s own; ringed white), middle click switches it off / on, wheel = its radius. '
                             'Ctrl + left-drag pans, Ctrl + wheel zooms.', wraplength=250,
                   foreground='#666').pack(fill='x', pady=(4, 0))
+        box = self.sphere_box = self._section('Sphere (the game\'s rules)', tab_edit)
+        self.sphere_box.pack_forget()            # shown instead of the brush while the sphere tool is picked
+        self.sphere_text = tk.StringVar()
+        ttk.Label(box, textvariable=self.sphere_text).pack(anchor='w')
+        self.sphere_ramp = tk.BooleanVar(value=app.sphere.ramp)
+        self._check(box, 'Mouse ramp (strength rises 0.1 per frame)', self.sphere_ramp,
+                    lambda: setattr(app.sphere, 'ramp', self.sphere_ramp.get())).pack(anchor='w', pady=(4, 0))
+        self._button(box, 'Empty the sphere', app.empty_sphere).pack(anchor='w', pady=(4, 0))
+        ttk.Label(box, text='Hold left to pick up, hold right to drop, middle click drops everything at once. '
+                            'What is picked up is chosen as in the game: lava within 5 cells beats water within 8; '
+                            'sand within 6 only when the cell under the cursor is dry. The sphere holds one material, '
+                            'up to 1,100 water or sand or 2,200 lava. Per frame each cell of a disc gives or gets '
+                            'rate x strength x frame time (water 10, lava 22, sand 16 per second); the disc '
+                            'grows with strength too. With a mouse the game ramps strength from 0.1 to 1 over the '
+                            'first 10 frames; off = full strength at once (a pad trigger pressed fully). Dropped '
+                            'lava lands at 120 whatever its heat; sand from grassland replants its most common plant. '
+                            'Not modelled: villagers, trees and items under the cursor, Breath powers, Amplify.',
+                  wraplength=250, foreground='#666').pack(fill='x', pady=(4, 0))
         box = self.brush_box = self._section('Brush (water, sand, rock, lava)', tab_edit)
         self.brush_radius = tk.IntVar(value=app.brush_radius)
         self.brush_strength = tk.DoubleVar(value=app.brush_strength)
@@ -600,11 +619,14 @@ class ControlPanel:
         self._put(self.esed_text, '%.2f' % app.emitter_sediment)
         self._put(self.etemp_text, '%.0f' % (app.vent_temperature * 8))
         self._enable(self.clear_btn, model)
-        want = self.source_box if app.tool in dv.EMITTER_TOOLS else self.brush_box   # one settings box at a time
+        want = self.source_box if app.tool in dv.EMITTER_TOOLS else \
+            self.sphere_box if app.tool == 'sphere' else self.brush_box   # one settings box at a time
         if not want.winfo_manager():
-            other = self.brush_box if want is self.source_box else self.source_box
-            other.pack_forget()
+            for other in (self.brush_box, self.source_box, self.sphere_box):
+                if other is not want:
+                    other.pack_forget()
             want.pack(fill='x', pady=(0, 5), before=self.edit_note)
+        self._put(self.sphere_text, app.sphere.describe())
         self._put(self.zoom_text, '%gx' % app.zoom)
         self._put(self.smooth, bool(app.smooth))
         for attr, v in self.checks.items():

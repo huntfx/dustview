@@ -65,7 +65,9 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
   D  terrain-change markers on/off (live only): terrain that changes in dry areas between frames,
      i.e. not caused by the simulation (moving dips, scripted terrain, powers). Magenta = lowered,
      yellow = raised; markers fade over 8 s; every spot is also logged to data/live/terrain_events_*.log
-  Edit tab (model mode): tools View (left-drag pans, click a totem: village on / off, wheel zooms) and
+  Edit tab (model mode): tools View (left-drag pans, click a totem: village on / off, wheel zooms), Sphere (the
+     game's own pick-up / drop, tools/sphere.py: left holds pick-up, right holds drop, middle drops everything;
+     material, amounts, discs, mouse strength ramp and carried plants as in the game's code) and
      water, sand, rock, lava: left button adds, middle smooths, right removes, wheel (or [ / ]) brush size,
      Ctrl + left-drag pans, Ctrl + wheel zooms. Adding / removing uses the game's own modifiers
      (Add/RemoveWater, Add/RemoveLava at the brush's heat, SoftGround, HardGround); smoothing moves each cell
@@ -97,7 +99,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageTk, ImageDraw
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import memscan, galileo, live_check, live_generators, dustsim  # noqa: E402
+import memscan, galileo, live_check, live_generators, dustsim, sphere  # noqa: E402
 from live_sources import regions  # noqa: E402
 try:
     import viewfast                     # compiled redraw helpers (numba)
@@ -1224,6 +1226,12 @@ class ModelSource(Source):
         with self.lock:
             self.pending_plants = getattr(self, 'pending_plants', []) + [fn]
 
+    def edit_grid_and_plants(self, fn):
+        """Queue fn(G, extra) changing the grid and the plant layers together in place (the player sphere);
+        extra is None when the map has no plant layers."""
+        with self.lock:
+            self.pending_both = getattr(self, 'pending_both', []) + [fn]
+
     helper = None                              # galileo.Resident running the game's own steps (job 0 water / lava,
     helper_failed = False                        # job 4 vegetation / fire, the modifiers); one helper process
     mods_failed = False                          # the helper could not run modifiers (e.g. an old simstep.exe)
@@ -1445,18 +1453,22 @@ class ModelSource(Source):
         with self.lock:
             todo, self.pending = self.pending, []
             plant_todo, self.pending_plants = getattr(self, 'pending_plants', []), []
-        if not todo and not plant_todo:
+            both_todo, self.pending_both = getattr(self, 'pending_both', []), []
+        if not todo and not plant_todo and not both_todo:
             return
         G = self.G
-        if todo:
+        if todo or both_todo:
             G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}   # a copy: read() may be converting the old state
             for fn in todo:
                 fn(G)
         ex = self.extra
-        if plant_todo and ex is not None and len(ex) > 7:
+        has_plants = ex is not None and len(ex) > 7
+        if (plant_todo or both_todo) and has_plants:
             ex = ex.copy()                       # published frames keep the old layers
             for fn in plant_todo:
                 fn(ex, G)
+        for fn in both_todo:
+            fn(G, ex if has_plants else None)
         with self.lock:
             self.G, self.extra, self.edits = G, ex, self.edits + 1
 
@@ -2312,7 +2324,9 @@ def model_from_map(name, villages=None, progress='none', grid_path=None):
 
 
 # ---------------------------------------------------------------- editing (model mode)
-TOOLS = ('inspect', 'water', 'lava', 'sand', 'rock', 'spring', 'drain', 'vent', 'lava drain')   # 'inspect' = View
+TOOLS = ('inspect', 'sphere', 'water', 'lava', 'sand', 'rock', 'spring', 'drain', 'vent', 'lava drain')   # 'inspect' = View
+# 'sphere': the player's sphere by the game's rules (tools/sphere.py): left holds pick-up, right holds drop,
+# middle drops everything at once; what it holds is kept between strokes (App.sphere).
 EDIT_TOOLS = ('water', 'lava', 'sand', 'rock')
 # Source tools (Edit tab): left click places, right click removes the nearest source (placed or the level's),
 # middle click switches it off / on. sign: +1 adds fluid, -1 drains; lava: uses the lava heat setting.
@@ -2320,7 +2334,7 @@ EMITTER_TOOLS = {'spring': (+1, False), 'drain': (-1, False), 'vent': (+1, True)
 EMITTER_RATE = 0.66        # per cell per tick: the shipped springs (Map 2 / 5 / 9 generators; the Map 9 vent has 1.04)
 EMITTER_RADIUS = 2.5       # the shipped springs (Map 9's vent: 1.5)
 EMITTER_RADIUS_MIN, EMITTER_RADIUS_MAX = 0.5, 20.0
-TOOL_COLOURS = {'water': (120, 200, 255), 'lava': (255, 120, 40), 'sand': (240, 210, 140), 'rock': (200, 200, 200),
+TOOL_COLOURS = {'sphere': (255, 255, 255), 'water': (120, 200, 255), 'lava': (255, 120, 40), 'sand': (240, 210, 140), 'rock': (200, 200, 200),
                 'spring': (120, 230, 255), 'drain': (170, 90, 255), 'vent': (255, 140, 30), 'lava drain': (200, 40, 60)}
 CONTROL = 0x0004                                 # Tk event.state bit for the Control key
 LAVA_TEMPERATURE = 255.0                         # internal units, as the level files' lava vents (new vents)
@@ -2884,6 +2898,8 @@ class App:
         self.flow_time, self.flow_clock = 0.0, time.time()   # flow texture time: runs with the simulation
         self.texture, self.tex_read = 'wp_foam_nofade', None   # engine texture view: entry, cell readout
         self.tool, self.brush_radius, self.brush_strength = 'inspect', 6, 10.0   # editing (model mode)
+        self.sphere = sphere.Sphere()                    # the sphere tool's contents (kept between strokes)
+        self.sphere_release = time.time()
         self.lava_temperature = LAVA_BRUSH_DEFAULT       # brush (simulator units)
         self.vent_temperature = LAVA_TEMPERATURE         # new lava vents
         self.emitter_rate, self.emitter_radius, self.emitter_sediment = EMITTER_RATE, EMITTER_RADIUS, 0.0
@@ -3276,9 +3292,12 @@ class App:
             return
         self.on_move(e)
         self.painting, self.paint_time = sign, None
+        self._sphere_first = self.tool == 'sphere'
         self.paint()
 
     def stop_paint(self):
+        if self.painting is not None and self.tool == 'sphere':
+            self.sphere_release = time.time()
         self.painting = None
         self.slice_drag = None
 
@@ -3291,12 +3310,49 @@ class App:
         dt = self.FRAME if self.paint_time is None else min(now - self.paint_time, 0.1)
         self.paint_time = now
         r, c = self.idx_r[self.mouse], self.idx_c[self.mouse]
+        if self.tool == 'sphere':
+            self.sphere_frame(int(c), int(r), 'absorb' if self.painting > 0 else 'drop', dt)
+            return
         if self.painting == 'smooth':
             self.src.edit(smooth_edit(self.tool, int(c), int(r), self.brush_radius, dt, self.brush_strength,
                                       getattr(self, 'game_smooth', True)))
             return
         self.src.edit(brush_edit(self.tool, int(c), int(r), self.brush_radius,
                                  self.painting * self.brush_strength * dt, self.src.P, self.lava_temperature))
+
+    # ---- the sphere tool (game rules, tools/sphere.py)
+    def sphere_frame(self, col, row, button, dt):
+        """Queue one sphere frame of dt seconds at (col, row) (paint() calls this once per UI frame); the model
+        thread runs it on the grid and plant layers."""
+        sp, P = self.sphere, self.src.P
+        if self._sphere_first:                   # a new stroke: the button values fell 0.1 per frame since release
+            sp._input(None, time.time() - self.sphere_release)
+            self._sphere_first = False
+        self.src.edit_grid_and_plants(lambda G, ex: sp.frame(G, col, row, button, dt, ex, P))
+        self.dirty = True
+
+    _sphere_first = False
+
+    def sphere_drop_all(self, e):
+        if not self.is_model():
+            self.say('the sphere works on the Python model: press M (Continue in model) or load a map first')
+            return
+        self.on_move(e)
+        if self.mouse is None:
+            return
+        r, c = int(self.idx_r[self.mouse]), int(self.idx_c[self.mouse])
+        sp, P = self.sphere, self.src.P
+        self.src.edit_grid_and_plants(lambda G, ex: sp.frame(G, c, r, 'drop all', 1.0, ex, P))
+        self.dirty = True
+
+    def empty_sphere(self):
+        self.sphere.empty()
+        self.dirty = True
+
+    def sphere_radius(self):
+        """The pick-up disc at full strength for what the sphere holds (water when empty), for the outline."""
+        mat = self.sphere.material if self.sphere.material is not None else sphere.WATER
+        return int(self.sphere.params[mat][0] * 2.0 / 3.0)
 
     # ---- slice (Slice tab): a side-on cross-section between two points, in its own window
     def set_slice_point(self, which, disp):
@@ -3674,7 +3730,7 @@ class App:
         """Left button."""
         if self.tool == 'slice':                 # left button: point A
             self.set_slice_point('a', self.cell_at(e.x, e.y))
-        elif self.tool in EDIT_TOOLS and not e.state & CONTROL:
+        elif (self.tool in EDIT_TOOLS or self.tool == 'sphere') and not e.state & CONTROL:
             self.start_paint(e, +1)
         elif self.tool in EMITTER_TOOLS and not e.state & CONTROL:
             self.place_emitter(e)
@@ -3697,7 +3753,9 @@ class App:
             self.stop_paint()
 
     def on_middle(self, e):
-        if self.tool in EDIT_TOOLS:
+        if self.tool == 'sphere':
+            self.sphere_drop_all(e)
+        elif self.tool in EDIT_TOOLS:
             self.start_paint(e, 'smooth')
         elif self.tool in EMITTER_TOOLS:
             self.toggle_emitter(e)
@@ -4098,7 +4156,8 @@ class App:
         if self.tool not in ('inspect', 'slice') and self.mouse is not None:
             y, x = self.mouse
             emitter = self.tool in EMITTER_TOOLS
-            cx, cy, r = *self.to_px(y, x), ((self.emitter_radius if emitter else self.brush_radius) + 0.5) * k
+            rad = self.emitter_radius if emitter else self.sphere_radius() if self.tool == 'sphere' else self.brush_radius
+            cx, cy, r = *self.to_px(y, x), (rad + 0.5) * k
             dr = ImageDraw.Draw(img)
             dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=TOOL_COLOURS.get(self.tool, (255, 255, 255)), width=1)
             if emitter and self.is_model():          # the source a right / middle click would remove / switch
