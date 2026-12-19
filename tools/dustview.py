@@ -946,6 +946,8 @@ class ModelSource(Source):
         self.stones = [dict(t) for t in stones] if stones else []   # knowledge stones (sav_sources.knowledge_stones)
         self.creatures = creatures.Creatures(animals or (), seed=1)   # worms + planters (CREATURE_STEP)
         self.wanderers = creatures.Wanderers(seed=2)   # villages' wanderers, who paint type 5 (CREATURE_STEP)
+        import villages as villages_mod
+        self.villages = villages_mod.Villages(seed=3)  # huts and village destruction (VILLAGE_STEP)
         self.fire_trees = [dict(t) for t in fire_trees] if fire_trees else []   # dustsim.fire_tree_entries
         self.water_trees = [dict(t) for t in water_trees] if water_trees else []   # dustsim.water_tree_step
         self.bang_trees = [dict(t) for t in bang_trees] if bang_trees else []   # dustsim.bang_tree_step
@@ -988,6 +990,9 @@ class ModelSource(Source):
             schedule.fire = self._any_fire           # NoFireOnMap
             schedule.vegetation = self._plant_count  # CheckVegetationNumberOnce (worm / planter / villager rules)
             schedule.path_clear = self._path_clear   # PathIsClear (approximate villager walk)
+        for t in self.totems:                    # villages standing when the model starts: huts already built
+            if t.get('built'):
+                self.villages.found_complete(t)
         threading.Thread(target=self._loop, daemon=True).start()
 
     GAME_RATE = 31.0                             # the game's ticks per second
@@ -1052,6 +1057,8 @@ class ModelSource(Source):
                 extra = self._village_planting(G, extra)
             if CREATURE_STEP != 'off':           # worms and planters: arrivals from the script, then one AI update
                 extra = self._creature_step(G, extra)
+            if VILLAGE_STEP != 'off' and self.totems:
+                self._village_step(G, extra)
             with self.lock:
                 self.G, self.tick, self.sources = G, self.tick + 1, srcs
                 self.level_sources, self.off_sources = level, off
@@ -1364,8 +1371,8 @@ class ModelSource(Source):
         plants = VEGETATION_STEP if not (VEGETATION_STEP == 'game' and self.helper_failed) else 'off (game step failed)'
         terra = TERRAFORM_STEP if not (TERRAFORM_STEP == 'game' and (self.helper_failed or self.brush_failed)) else 'model (game brush failed)'
         lab = lambda v: STEP_LABELS.get(v, v)
-        return 'water/lava/sand: %s, sources/repels: %s, waves: %s, terraforming: %s, plants: %s, worms: %s' % (
-            lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants), lab(CREATURE_STEP))
+        return 'water/lava/sand: %s, sources/repels: %s, waves: %s, terraforming: %s, plants: %s, worms: %s, villages: %s' % (
+            lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants), lab(CREATURE_STEP), lab(VILLAGE_STEP))
 
     def _vegetation_tick(self, G):
         """One step of the game's own vegetation / fire job on the state before this tick's water step (ground,
@@ -1482,6 +1489,13 @@ class ModelSource(Source):
         note = getattr(self, 'progress_note', '')
         vil = (' | villages %d/%d%s (click a totem: village on/off)' % (sum(1 for t in self.totems if t.get('built')), len(self.totems),
                                                                (', from ' + note) if note else '')) if self.totems else ''
+        if self.totems and VILLAGE_STEP != 'off':
+            hs = self.villages.huts()
+            up = sum(1 for h in hs if h['state'] == 'standing')
+            vil += ', huts %d standing / %d' % (up, len(hs))
+            if self.villages.destroyed:
+                d = self.villages.destroyed[-1]
+                vil += ' | last village destroyed at %.0fs (%d, %d): %s (%d so far)' % (d[0], d[1], d[2], d[3], len(self.villages.destroyed))
         placed = len(self.user_sources)
         edited = ' (%d placed, %d off, %d removed)' % (placed, len(self.off_sources), len(self.removed)) if (
             placed or self.off_sources or self.removed) else ''
@@ -1555,9 +1569,10 @@ class ModelSource(Source):
         """Build / remove the village at totem t. Its songs (from the save or the live game) are kept and
         only act while the village exists."""
         t['built'] = not t.get('built')
-        self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
         if t['built']:
             self.found_village(t)
+            with_knowledge([t], level_number(self))   # a destroyed village dropped its songs as stones (VILLAGE_STEP);
+        self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)   # keep the water assumption
 
     def found_village(self, t):
         """The game's one-off founding edits for the village at totem t (VILLAGE_PLANTING): the rock -> sand
@@ -1637,6 +1652,30 @@ class ModelSource(Source):
         planting = sch is not None and sch.villagers_plant   # script's SpecieHumanMustModifyVegetation
         wn.step(villages, G, extra[6] if has else None, extra[7] if has else None, planting)
         return extra
+
+    def _village_step(self, G, extra):
+        """Huts of every built village, one frame (villages.Villages): new villages get their 7 huts, huts on
+        flooded / lava / burning / undercut cells collapse, and a village that loses them (or whose own cell is hit
+        while it is being built) is destroyed: unbuilt, songs dropped as knowledge stones near it."""
+        import villages as villages_mod
+        vs = self.villages
+        vs.sync(self.totems)
+        plants = extra[6] if extra is not None and len(extra) > 6 else (
+            self.extra[6] if self.extra is not None and len(self.extra) > 6 else None)
+        lost = vs.step(1 / 31, G, plants)
+        if not lost:
+            return
+        for t, why in lost:
+            t['built'] = False
+            self.stones = self.stones + villages_mod.song_stones(t, vs.rng)
+            t['water'], t['lava'] = 0.0, 0.0
+            when = self.schedule.time if self.schedule is not None and hasattr(self.schedule, 'time') else self.tick / 31
+            if why == 'lost its huts':
+                lost_to = sorted({h.get('why') for h in vs.last_lost.get(id(t), [])} - {None})
+                why += ' (%s)' % ', '.join(lost_to) if lost_to else ''
+            vs.destroyed.append((when, t['col'], t['row'], why))
+            print('village at (%d, %d) destroyed: %s (tick %d)' % (t['col'], t['row'], why, self.tick), flush=True)
+        self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
 
     def _village_planting(self, G, extra):
         """One ring of every village still planting (dustsim.village_plant_ring), on this tick's sand (G) and
@@ -2308,6 +2347,10 @@ CREATURE_STEP = 'model'       # worms (destroyers) and planters: 'off' | 'model'
                               # SpawnAnimal once the plant count is reached, animals from saves / the live game,
                               # walking, digging / planting, breeding under the cap of 10, death; walk approximate;
                               # plus each built village's wanderers, who paint type 5: creatures.Wanderers)
+VILLAGE_STEP = 'model'        # huts and village destruction: 'off' | 'model' (tools/villages.py, read from dustai
+                              # 2026-12-19: 7 huts per village, each lost to water > 2 / lava / a burning plant /
+                              # a ground step > 10 at its cell; the village goes when fewer than 3 stand, or while
+                              # being built when its own cell is hit; its songs drop as knowledge stones)
 STEP_LABELS = {'off': 'disabled', 'game': 'game', 'model': 'model', 'gpu': 'model on the GPU'}
 
 
@@ -3999,6 +4042,20 @@ class App:
                     (250, 235, 80) if a.get('mode') == 'flee' else
                     (235, 120, 170) if a['kind'] == 'destroyer' else (90, 220, 90))
                 dr.ellipse([cx - r, cy - r, cx + r, cy + r], fill=colour, outline=(40, 20, 30))
+        vls = getattr(self.src, 'villages', None) if self.overlay and VILLAGE_STEP != 'off' else None
+        if vls is not None and vls.by_totem:     # huts (villages.py): brown square standing, outlined = waiting /
+            dr = ImageDraw.Draw(img)             # being built, red = collapsing
+            r = max(2.0, 1.5 * self.scale)
+            for h in vls.huts():
+                y, x = self.cell_to_disp[int(h['row']), int(h['col'])]
+                cx, cy = self.to_px(y, x)
+                st = h['state']
+                if st == 'standing':
+                    dr.rectangle([cx - r, cy - r, cx + r, cy + r], fill=(150, 95, 45), outline=(50, 30, 15))
+                elif st == 'collapsing':
+                    dr.rectangle([cx - r, cy - r, cx + r, cy + r], fill=(220, 40, 30), outline=(60, 10, 10))
+                else:
+                    dr.rectangle([cx - r, cy - r, cx + r, cy + r], outline=(150, 95, 45))
         wns = getattr(self.src, 'wanderers', None) if self.overlay else None
         if wns is not None and wns.by_village:   # villages' wanderers (the villagers who paint type 5): white dot
             dr = ImageDraw.Draw(img)
@@ -4249,6 +4306,8 @@ def main():
                     help="water / lava / sand step at start (Model tab): model = CPU, gpu = CUDA (dustsim_gpu)")
     ap.add_argument('--plants', choices=('off', 'game', 'model', 'gpu'),
                     help="vegetation / fire step at start (Model tab): model = CPU, gpu = CUDA (ganja_gpu)")
+    ap.add_argument('--village-damage', choices=('off', 'model'),
+                    help="huts and village destruction (VILLAGE_STEP; default 'model')")
     ap.add_argument('--worms', choices=('off', 'model'),
                     help='worms / planters at start (Model tab): model = tools/creatures.py')
     ap.add_argument('--speed', type=int, choices=(0, 1, 2, 4), help='with --model: start at this model speed (0 = as fast as possible)')
@@ -4267,6 +4326,9 @@ def main():
     if a.worms:
         global CREATURE_STEP
         CREATURE_STEP = a.worms
+    if a.village_damage:
+        global VILLAGE_STEP
+        VILLAGE_STEP = a.village_damage
     root = tk.Tk()
     import level_schedule
     vil = level_schedule.parse_villages(a.villages) if a.villages else None

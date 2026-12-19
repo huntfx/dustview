@@ -110,7 +110,8 @@ class ControlPanel:
                                      ('WAVE_STEP', 'Waves / tide', ('off', 'model')),
                                      ('TERRAFORM_STEP', 'Terraforming', ('off', 'game', 'model')),
                                      ('VEGETATION_STEP', 'Vegetation / fire', ('off', 'game', 'model', 'gpu')),
-                                     ('CREATURE_STEP', 'Creatures', ('off', 'model'))):
+                                     ('CREATURE_STEP', 'Creatures', ('off', 'model')),
+                                     ('VILLAGE_STEP', 'Village damage', ('off', 'model'))):
             row = ttk.Frame(box); row.pack(fill='x', pady=(2, 0))
             ttk.Label(row, text=label, width=17).pack(side='left')
             var = self.step_vars[attr] = tk.StringVar(value=getattr(dustview, attr))
