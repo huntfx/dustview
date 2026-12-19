@@ -3430,25 +3430,58 @@ class App:
 
     SPHERE_COLOURS = {sphere.WATER: (90, 170, 255), sphere.LAVA: (255, 110, 30), sphere.SAND: (230, 195, 120)}
 
+    _sphere_in_scene = False
+
+    def _sphere_ball(self):
+        """(ball RGBA image, left, top) of the sphere tool's ball at the mouse, or None: a lit ball textured with
+        what the sphere holds (sphere_ball), its radius growing with the cube root of the fill (empty: a small
+        glass ball), turning (faster while picking up / dropping)."""
+        if self.tool != 'sphere' or self.mouse is None:
+            return None
+        sp = self.sphere
+        y, x = self.mouse
+        cx, cy = self.to_px(y, x)
+        r = (self.sphere_radius() + 0.5) * self.px_per_cell()
+        frac = min(1.0, float(sp.held) / max(sp.capacity(), 1e-6)) if sp.material is not None else 0.0
+        R = max(4.0, r * (0.25 + 0.5 * frac ** (1 / 3)))
+        now = time.time()
+        speed = (0.4 if self.painting == 1 else 0.55) if self.painting is not None else SPHERE_SPIN
+        self._sphere_phase = (getattr(self, '_sphere_phase', 0.0) + speed * min(now - getattr(self, '_sphere_t', now), 0.2)) % 1.0
+        self._sphere_t = now
+        self.dirty = True                        # keep the ball turning
+        ball = sphere_ball(sp.material, R, self._sphere_phase)
+        return ball, int(round(cx - ball.width / 2)), int(round(cy - ball.height / 2))
+
+    def sphere_into(self, hi):
+        """Blend the ball into the RGB array hi (textured view, before fog and colour grading). True if drawn."""
+        b = self._sphere_ball()
+        if b is None:
+            return False
+        ball, x0, y0 = b
+        a = np.asarray(ball, np.float32)
+        H, W = hi.shape[:2]
+        ys, xs = max(0, -y0), max(0, -x0)
+        ye, xe = min(a.shape[0], H - y0), min(a.shape[1], W - x0)
+        if ye <= ys or xe <= xs:
+            return True
+        win = hi[y0 + ys:y0 + ye, x0 + xs:x0 + xe].astype(np.float32)
+        src = a[ys:ye, xs:xe]
+        al = src[..., 3:4] / 255
+        hi[y0 + ys:y0 + ye, x0 + xs:x0 + xe] = (win * (1 - al) + src[..., :3] * al + 0.5).astype(np.uint8)
+        return True
+
     def draw_sphere(self, img, dr, cx, cy, r):
-        """The sphere tool's cursor: the game's sphere as a lit ball at the cursor, textured with what it holds
-        (sphere_ball), its size growing with the cube root of the fill (empty: a small glass ball), the amount
-        beside it. Returns the outline colour (the material's, white when empty)."""
+        """The sphere tool's cursor on top of the finished picture: the ball (unless already drawn into the scene
+        before grading, sphere_into) and the amount held. Returns the outline colour (material's, white empty)."""
         sp = self.sphere
         mat, held = sp.material, float(sp.held)
         colour = self.SPHERE_COLOURS.get(mat, (255, 255, 255))
-        frac = min(1.0, held / max(sp.capacity(), 1e-6)) if mat is not None else 0.0
-        R = max(4.0, r * (0.25 + 0.5 * frac ** (1 / 3)))
-        now = time.time()
-        busy = self.painting is not None
-        speed = (0.4 if self.painting == 1 else 0.55) if busy else SPHERE_SPIN
-        self._sphere_phase = (getattr(self, '_sphere_phase', 0.0) + speed * min(now - getattr(self, '_sphere_t', now), 0.2)) % 1.0
-        self._sphere_t = now
-        ball = sphere_ball(mat, R, self._sphere_phase)
-        img.paste(ball, (int(round(cx - ball.width / 2)), int(round(cy - ball.height / 2))), ball)
+        if not self._sphere_in_scene:
+            b = self._sphere_ball()
+            if b is not None:
+                img.paste(b[0], (b[1], b[2]), b[0])
         if mat is not None and held > 0:
             draw_text(img, (cx + r + 4, cy - 6), '%s %.0f' % (sp.NAMES[mat], held), colour)
-        self.dirty = True                        # keep the ball turning
         return colour
 
     def sphere_radius(self):
@@ -4064,12 +4097,14 @@ class App:
             if self.show_scenery:                    # before fog / grading, so the meshes get them too
                 hi = self.draw_scenery(hi, fr)
                 self.mark('draw: scenery')
+            self._sphere_in_scene = self.sphere_into(hi)   # the sphere tool's ball too (fog, curves, bloom)
             hi = flowtex.apply_fog(hi, self.flow.level, rparams)  # the level's fog, evenly (flowtex.FOG_VIEW_DIST)
             if self.post_grade:                      # the game's final composite: bloom + colour curves
                 hi = flowtex.post_grade(hi, self.flow.level, rparams)   # the level's curves
             img = Image.fromarray(np.ascontiguousarray(hi), 'RGB')
             self.flow_drawn = time.time()
         elif self.flow_on and self.view == 'natural':
+            self._sphere_in_scene = False
             if self.zoom == 1:
                 hi = self.flow.shade(rgb, fr.water, fr.flux, self.flow_time, fr.lava, sediment=fr.sediment)
             else:                                # render just the visible window at screen resolution
@@ -4079,6 +4114,7 @@ class App:
             img = Image.fromarray(np.ascontiguousarray(self.orient(hi)), 'RGB')
             self.flow_drawn = time.time()
         else:
+            self._sphere_in_scene = False
             img = Image.fromarray(np.ascontiguousarray(self.orient(rgb)), 'RGB')
             if self.scale != 1 or self.zoom != 1:
                 smooth = self.smooth and self.zoom != 1
