@@ -221,6 +221,30 @@ def animals(u):
     return out
 
 
+KNOWLEDGE_STONE_TAG = b'\x20\x20\x00\x01'
+SONGS = {0x10400009: 'water', 0x1040000A: 'lava'}
+
+
+def knowledge_stones(u):
+    """Knowledge stones (entity type 0x20200001, species 0x10200001 / Rock_0.ai) in a save or level file
+    (2026-12-19, findings/villages-villagers-creatures.md "Knowledge stones in the level files"): records of
+    0x120 / 0x114 or 0x130 / 0x124 bytes (sizes at -0x10 / -8, the second 0xC less); from the type word +0x28
+    world x, y, z (col = 256 + 2x/3) and +0xA0 the song it carries (0x10400009 repel water, 0x1040000A repel
+    lava; the entity's knowledge +0x12C). The class default (sizes 0x87654321 / ...) is skipped."""
+    out = []
+    i = u.find(KNOWLEDGE_STONE_TAG)
+    while i >= 0:
+        if i >= 0x10:
+            a, b = u32(u, i - 0x10), u32(u, i - 8)
+            if a != 0x87654321 and a - b == 0xC and b >= 0xA4:
+                x, y, z = f32(u, i + 0x28), f32(u, i + 0x2C), f32(u, i + 0x30)
+                k = u32(u, i + 0xA0)
+                out.append(dict(x=x, y=y, z=z, col=int(256 + 2 * x / 3), row=int(256 + 2 * y / 3),
+                                knowledge=k, song=SONGS.get(k)))
+        i = u.find(KNOWLEDGE_STONE_TAG, i + 1)
+    return out
+
+
 FIRE_TREE_TAG = b'\x28\x00\x00\x02'
 
 

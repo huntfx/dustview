@@ -36,7 +36,8 @@ findings/water-lava-sim.md "Worms". What is exact and what is approximated:
       anchor beyond the wander radius (13.3 cells), plus separation from close neighbours;
     - fleeing (worms only, brain check priority 9): while a villager (here: a village's wanderer, the only
       villagers simulated) is within 7 units, the worm runs straight away from the centroid of those within range
-      at m_runningSpeed 10 units/s, still digging (the game's flee steering 0x10023390 was not followed);
+      at m_runningSpeed 10 units/s, still digging; steering as the game's 0x10023390 (centroid force x 20 + separation x 7, water / lava not avoided); worms also
+      flee burning plants and lava within 6 cells (the threat sensor, `threat_cells`);
     - rage: the plant share is the type 9 / 10 cells within m_perceptionRadius (a disc of 6.7 cells) / 169,
       recomputed every 11th AI update (every 6th while raging), as the game's plant sensor; the back-to-centre
       go-to runs at walking speed (its speed mode was not read); the spiral turns anticlockwise (not read);
@@ -112,6 +113,8 @@ SENSOR = 2                                 # grid sensor reach: 3 units x 2/3 = 
 SLOPE_MAX = 2.0                            # min(|m_navigationTerrainSlopeMin/MaxThreshold|): height per world unit
 BLOCKING = (9, 10)                         # plant types whose species has m_humansBlockingFactor 0 (the trees)
 REPULSION = 2.0                            # m_repulsionFactor
+FLEE_TIMER = {'destroyer': 0.0, 'planter': 5.0}   # m_fFleeTimer (Creature_H_1 / Creature_A_1.ai)
+FLEE_REPULSION = 10.0                      # the flee steering multiplies it by 10 (dustai 0x100237B1)
 BLEND = 0.2                                # new velocity blended in per frame
 WANDER_TURN = math.radians(15)             # approximation: random heading change per frame, uniform +-
 DIG_DEPTH = 0.02                           # m_fDestroyDeepth (per AI update, not per second)
@@ -269,6 +272,69 @@ def sensed(col, row, W, T=None, c6=None):
     return out
 
 
+THREAT_RINGS = int(10.0 * 2.0 / 3.0)        # threat sensor radius: m_perceptionRadius 10 units x 2/3 = 6 cells
+THREAT_MAX = 32                            # the sensor keeps at most 32 cells
+
+
+def threat_cells(col, row, W, c6=None):
+    """The animal's threat sensor (filter kind 0xD, flags 3, registered at 0x10053050; query 0x100C6508 -> ring test
+    0x100C54E0 -> cell test 0x100C2E90, read 2026-12-18): square rings around the animal's cell out to 6 cells, cells
+    33..478, listed when the plant is burning (component 6 bit 0x40) or the cell is lava; at most 32. A destroyer
+    flees while this list is not empty (0x1003FD00), from these points too. Ring order kept, order within a ring
+    approximated (row-major). Returns points as dicts x, y (cell centres)."""
+    R = THREAT_RINGS
+    r0, r1, c0, c1 = max(row - R, LO), min(row + R, HI), max(col - R, LO), min(col + R, HI)
+    if r0 > r1 or c0 > c1:
+        return []
+    hot = np.asarray(W[r0:r1 + 1, c0:c1 + 1]) < 0
+    if c6 is not None:
+        hot |= (np.asarray(c6[r0:r1 + 1, c0:c1 + 1], np.uint32) & 0x40) != 0
+    ys, xs = np.nonzero(hot)
+    if not len(ys):
+        return []
+    ys, xs = ys + r0, xs + c0
+    ring = np.maximum(np.abs(ys - row), np.abs(xs - col))
+    order = np.lexsort((xs, ys, ring))[:THREAT_MAX]
+    return [dict(x=float(xs[k]) + 0.5, y=float(ys[k]) + 0.5) for k in order]
+
+
+def _separation(a, others, rng):
+    """Separation force before its factor: sum over neighbours within m_separationRadius of (1 - d / R) x the unit
+    vector away, clamped to length 1 (dustai 0x100D6150)."""
+    px = py = 0.0
+    for b in others:
+        if b is a:
+            continue
+        dx, dy = a['x'] - b['x'], a['y'] - b['y']
+        d = math.hypot(dx, dy)
+        if 1e-3 < d < SEPARATION:
+            px += (1 - d / SEPARATION) * dx / d
+            py += (1 - d / SEPARATION) * dy / d
+        elif d <= 1e-3:                    # on the same spot (just spawned / born): push apart at random
+            ang = rng.uniform(-math.pi, math.pi)
+            px += math.cos(ang)
+            py += math.sin(ang)
+    n = math.hypot(px, py)
+    if n > 1:
+        px, py = px / n, py / n
+    return px, py
+
+
+def _flee_heading(a, threats, others, rng):
+    """Heading while fleeing (dustai 0x10023390, read 2026-12-18): the same flocking sum as the walk (0x100D6150) but
+    its obstacle points are the fled-from entities (and the threat list's cells, not modelled) instead of the grid
+    sensor's cells, with m_repulsionFactor x 10 (= 20) and attraction x 0; separation x 7 stays. So the unit vector
+    away from the villagers' centroid dominates, and water / lava are not avoided while fleeing."""
+    dx = a['x'] - sum(w['x'] for w in threats) / len(threats)
+    dy = a['y'] - sum(w['y'] for w in threats) / len(threats)
+    d = math.hypot(dx, dy)
+    sx, sy = (REPULSION * FLEE_REPULSION * dx / d, REPULSION * FLEE_REPULSION * dy / d) if d > 1e-6 else (0.0, 0.0)
+    px, py = _separation(a, others, rng)
+    sx += SEPARATION_FACTOR * px
+    sy += SEPARATION_FACTOR * py
+    return math.atan2(sy, sx) if (sx or sy) else a['heading'] + math.pi
+
+
 def _steer(a, others, rng, dt, W=None, T=None, c6=None):
     """New heading for a walking animal: away from the cells its grid sensor lists (sensed) and from close
     neighbours if any, else a random wander step, turned back towards the anchor once outside the wander radius
@@ -286,22 +352,7 @@ def _steer(a, others, rng, dt, W=None, T=None, c6=None):
             if d > 1e-6:
                 sx += REPULSION * dx / d
                 sy += REPULSION * dy / d
-    px = py = 0.0
-    for b in others:
-        if b is a:
-            continue
-        dx, dy = a['x'] - b['x'], a['y'] - b['y']
-        d = math.hypot(dx, dy)
-        if 1e-3 < d < SEPARATION:
-            px += (1 - d / SEPARATION) * dx / d
-            py += (1 - d / SEPARATION) * dy / d
-        elif d <= 1e-3:                    # on the same spot (just spawned / born): push apart at random
-            ang = rng.uniform(-math.pi, math.pi)
-            px += math.cos(ang)
-            py += math.sin(ang)
-    n = math.hypot(px, py)
-    if n > 1:
-        px, py = px / n, py / n
+    px, py = _separation(a, others, rng)
     sx += SEPARATION_FACTOR * px
     sy += SEPARATION_FACTOR * py
     h = a['heading']
@@ -449,16 +500,24 @@ class Creatures:
                     continue               # no breeding, walking or digging while swimming
             spec = KINDS[a['kind']]
             mode = a.get('mode')
-            # flee (priority 9, destroyers only): one frame at a time (m_fFleeTimer 0), so it lasts while a
-            # villager is within 7 units; when it stops, the walk starts again with a new anchor
+            # flee (priority 9; worms: brain slot 6 0x100442A0, planters: the generic brain's 0x10042100, same
+            # trigger 0x1003FD00): a villager within 7 units or the threat sensor's burning plants / lava within 6
+            # cells. A flee lasts m_fFleeTimer: 0 s for worms (one frame at a time, so while threatened), 5 s for
+            # planters (fleeing from the last points seen); when it stops, the walk starts again with a new anchor
             threats = [w for w in villagers if (w['x'] - a['x']) ** 2 + (w['y'] - a['y']) ** 2
-                       <= FLEE_RADIUS * FLEE_RADIUS] if a['kind'] == 'destroyer' else []
+                       <= FLEE_RADIUS * FLEE_RADIUS]
+            threats = threats + threat_cells(col, row, G['W'], c6)
             if threats:
                 if mode != 'flee':
                     a['mode'], a['rage'] = 'flee', None
                     self.flees += 1
+                a['flee_left'], a['flee_from'] = FLEE_TIMER[a['kind']], threats
             elif mode == 'flee':
-                _restart_walk(a)
+                a['flee_left'] = a.get('flee_left', 0.0) - dt
+                if a['flee_left'] > 0 and a.get('flee_from'):
+                    threats = a['flee_from']
+                else:
+                    _restart_walk(a)
             # rage (priority 6): the plant sensor refreshes the tree share every 11th update (6th while raging)
             a['sense'] = a.get('sense', 0) + 1
             if c6 is not None and a['sense'] >= (SENSE_EVERY_RAGE if a.get('mode') == 'rage' else SENSE_EVERY):
@@ -485,10 +544,8 @@ class Creatures:
                 if _rage(a, dt):
                     _restart_walk(a)
             else:
-                if mode == 'flee':         # away from the villagers in range, at running speed
-                    dx = a['x'] - sum(w['x'] for w in threats) / len(threats)
-                    dy = a['y'] - sum(w['y'] for w in threats) / len(threats)
-                    a['heading'] = math.atan2(dy, dx) if (dx or dy) else a['heading'] + math.pi
+                if mode == 'flee':         # the game's flee steering (0x10023390), at running speed
+                    a['heading'] = _flee_heading(a, threats, alive, rng)
                     v = RUN[a['kind']] / UNITS_PER_CELL
                 else:                      # the default walk around the anchor
                     a['heading'] = _steer(a, alive, rng, dt, W, G['T'], c6)

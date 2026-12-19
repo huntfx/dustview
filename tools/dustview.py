@@ -88,7 +88,7 @@ unchanged afterwards (always true while the game is paused).
 Grid component layout: 0 ground surface (includes soft ground), 1 soft ground, 2 fluid (negative =
 lava), 3 sediment (water) or temperature (lava, internal units), 4/5 flux pairs (u16, 1/256 units).
 """
-import argparse, os, struct, sys, threading, time
+import argparse, math, os, struct, sys, threading, time
 # numba's OpenMP workers wait passively: the model thread and the redraw both run parallel kernels, and
 # spinning workers of one starved the other (redraw 94 -> 63 ms at 1x with the model running, 2026-11-26)
 os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
@@ -171,6 +171,11 @@ SONG_MODE = {'water': -1, 'lava': +1}
 # ring out to 19 cells, one ring per model tick (the game: one per AI update). Villages already built in a
 # save or the live game have planted already and are left alone. False = founding changes no cells.
 VILLAGE_PLANTING = True
+# A village takes the song of every knowledge stone within m_influenceRadius 14 units (Village_0.ai; 1 cell =
+# 1.5 units) of it when it is set up, and the stone goes (dustai 0x10073E70, village event 4; findings/villages-
+# villagers-creatures.md). The model does this when a village is founded (Totem click / placed totem), with the
+# village at its totem. Stones elsewhere need villagers sent by the player (CopyRockToRock), not modelled.
+STONE_PICKUP_RADIUS = 14.0 / 1.5
 def with_knowledge(totems, level=None):
     """Give every totem the repel-water knowledge (assumption: all villages repel water; the exact rule
     is in the game code, not read yet). Lava repel stays as found. Returns the totems (changed in place)."""
@@ -936,8 +941,9 @@ class ModelSource(Source):
     name = 'python model'
 
     def __init__(self, grid, params, sources, tick=0, label='', repulsors=(), schedule=None, totems=None,
-                 fire_trees=None, water_trees=None, bang_trees=None, animals=None):
+                 fire_trees=None, water_trees=None, bang_trees=None, animals=None, stones=None):
         import creatures
+        self.stones = [dict(t) for t in stones] if stones else []   # knowledge stones (sav_sources.knowledge_stones)
         self.creatures = creatures.Creatures(animals or (), seed=1)   # worms + planters (CREATURE_STEP)
         self.wanderers = creatures.Wanderers(seed=2)   # villages' wanderers, who paint type 5 (CREATURE_STEP)
         self.fire_trees = [dict(t) for t in fire_trees] if fire_trees else []   # dustsim.fire_tree_entries
@@ -981,6 +987,7 @@ class ModelSource(Source):
             schedule.totems = lambda: self.totems    # statue conditions (script_conditions)
             schedule.fire = self._any_fire           # NoFireOnMap
             schedule.vegetation = self._plant_count  # CheckVegetationNumberOnce (worm / planter / villager rules)
+            schedule.path_clear = self._path_clear   # PathIsClear (approximate villager walk)
         threading.Thread(target=self._loop, daemon=True).start()
 
     GAME_RATE = 31.0                             # the game's ticks per second
@@ -1015,6 +1022,8 @@ class ModelSource(Source):
             waves = WAVE_STEP == 'model'
             if sch is not None:
                 sch.tick(1 / 31, ground=self.G['T'])
+                if getattr(sch, 'repel_power_given', 0) != self.__dict__.get('_repel_given', 0):
+                    self._give_repel_power()         # Story 13's GiveRepelPower: both songs on every totem
                 level = sch.sources()                # fresh dicts: 'activity' (burial) is set by the tick,
                 if waves:                            # so publish them only after it
                     self.P['BorderWaterSurfaceHeight'] = sch.border_level   # tide (kept as it was while off)
@@ -1222,6 +1231,8 @@ class ModelSource(Source):
             vr.forced = self.schedule.forced_songs() if self.schedule is not None else set()
             ex = getattr(self, 'extra', None)    # grid component 6: burning plants for the lava song
             reps = vr.entries(self.G, reps, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
+            vr.warnings(self.G, self.totems, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
+                                                 # t['warning'] for the script's CountVillageWarnings (Story 6)
         self.last_repels = (self.tick + 1, reps)     # for the beat indicator (App.draw_beat)
         peaks = [e for e in reps if e.get('amount', 1) > 1.5]
         if peaks:
@@ -1242,6 +1253,8 @@ class ModelSource(Source):
             for e in reps:
                 dustsim.repulse_fluid(G, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
         if self.fire_trees:                      # fire trees: RemoveWater while active (after the sources, as the
+            dustsim.fire_tree_wither_step(G, self.fire_trees, 1 / self.GAME_RATE)   # water > 6 / lava: wither -> seed
+            dustsim.fire_tree_seed_step(G, self.fire_trees, 1 / self.GAME_RATE, self.totems)   # seeds root (off)
             trees = dustsim.fire_tree_entries(self.fire_trees, 1 / self.GAME_RATE)   # game's list orders them)
             if mods != 'off' and trees:
                 dustsim.apply_modifiers(G, trees, self.P)
@@ -1509,6 +1522,15 @@ class ModelSource(Source):
             self._fire_of = ex
         return self._fire
 
+    def _give_repel_power(self):
+        """The level script's GiveRepelPower (dustai 0x100A55D0): every statue learns repel water and repel lava.
+        Songs here are radii (SONG_RADIUS); the repulsors follow the totems' built flag as usual."""
+        self._repel_given = self.schedule.repel_power_given
+        for t in self.totems:
+            t['water'] = t.get('water') or SONG_RADIUS['water']
+            t['lava'] = t.get('lava') or SONG_RADIUS['lava']
+        self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
+
     def add_totem(self, col, row):
         """Place a totem with a village (Edit tab, Totem tool; for Story 13, where the player makes the
         statues: its script asks for villages on StatueId 0-3, numbered in the order they were made in the one
@@ -1541,6 +1563,7 @@ class ModelSource(Source):
         """The game's one-off founding edits for the village at totem t (VILLAGE_PLANTING): the rock -> sand
         modifiers now (before the next tick), then its planting, one ring per tick from the next tick on.
         Removing a village leaves its plants; building it again plants again, as a new founding."""
+        self.pick_up_stones(t)
         if not VILLAGE_PLANTING:
             return
         col, row = int(t['col']), int(t['row'])
@@ -1548,6 +1571,36 @@ class ModelSource(Source):
         self.edit(lambda G: dustsim.village_soften(G, col, row, P))
         with self.lock:
             self.plantings = [p for p in self.plantings if (p[0], p[1]) != (col, row)] + [[col, row, 0]]
+
+    def pick_up_stones(self, t):
+        """The game's stone pick-up when a village is set up (dustai 0x10073E70): every knowledge stone within
+        STONE_PICKUP_RADIUS cells of the totem teaches its song and is removed. Returns the songs taught."""
+        got = []
+        keep = []
+        for s in self.stones:
+            if s.get('song') and math.hypot(s['col'] - t['col'], s['row'] - t['row']) <= STONE_PICKUP_RADIUS:
+                if not t.get(s['song']):
+                    t[s['song']] = SONG_RADIUS[s['song']]
+                got.append(s['song'])
+            else:
+                keep.append(s)
+        if got:
+            self.stones = keep
+            self.other_modifiers = totem_repulsors(self.totems, self.loose_repulsors)
+        return got
+
+    def _path_clear(self, start, end):
+        """PathIsClear for the level script: script_conditions.villager_path_clear on the model grid, worked
+        out at most once a second per (start, end) (the script asks every tick while it waits)."""
+        import script_conditions
+        cache = self.__dict__.setdefault('_path_cache', {})
+        key = (tuple(start or ()), tuple(end or ()))
+        hit = cache.get(key)
+        if hit is not None and self.tick - hit[0] < 31:
+            return hit[1]
+        v = script_conditions.villager_path_clear(self.G, start, end)
+        cache[key] = (self.tick, v)
+        return v
 
     def _plant_count(self, t=None):
         """The level script's plant cover: type 1 + type 13 cells (creatures.plant_count), kept until the plant
@@ -2210,7 +2263,8 @@ def model_from_map(name, villages=None, progress='none', grid_path=None):
     animals = creatures.from_save(sav_sources.animals(tu), random.Random(1)) if grid_path else []   # worms / planters
     ms = ModelSource(grid, galileo.fluid_params(border=border), sch.sources(), 0, label, schedule=sch,
                      totems=list(tot.values()), fire_trees=trees, water_trees=sav_sources.water_trees(tu),
-                     bang_trees=sav_sources.bang_trees(tu), animals=animals)
+                     bang_trees=sav_sources.bang_trees(tu), animals=animals,
+                     stones=sav_sources.knowledge_stones(tu))
     ms.progress_note = note
     ms.level_name = name
     if villages is not None:                     # an explicit --villages schedule overrides the totem count

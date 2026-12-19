@@ -444,6 +444,80 @@ def fire_tree_entries(trees, dt=1 / 31):
     return out
 
 
+FIRE_TREE_SEED = dict(time_to_activate_seed=10.0, water_threshold_max=6.0, lava_threshold_max=0.0,
+                      exclusion_village=15.0, exclusion_stone=4.0, exclusion_statue=7.0)
+# Pyrix_0.ai (DustAi::Pyrix, the fire tree; read 2026-12-18): m_timeToActivateSeed 10, m_waterThresholdMin / Max
+# 0 / 6, m_lavaThresholdMin / Max 0 / 0, m_heightThresholdMin / Max 0 / 255, m_groundType 0x10010001 (any ground;
+# 0x10010002 = sand needed, 0x10010003 = bare rock needed, dustai 0x1007F02B / 0x1007F084), m_entityExclusion
+# VILLAGE 15 / ROCK (knowledge stone) 4 / STATUE 7 world units (1.5 per cell).
+
+
+FIRE_SEED_ROOTING = False
+# Off by default (2026-12-18): something unread holds seeds back. Of the 15 fire-tree seeds in profile_01 MAP_05 /
+# 06 / 07 (105-1,532 s old), 5 float on water > 6 (cell test fails) and 8 of the other 10 lie within 5 world units of
+# another fire tree (no spacing rule in the code: m_vitalSpace is only a debug readout); this would root them at once.
+
+
+def fire_tree_seed_step(G, trees, dt=1 / 31, totems=()):
+    """Fire-tree seeds (state 1) rooting, as the seed state 0x10081060 decides it (findings/water-lava-sim.md
+    "Fire trees"): clock += dt; once clock >= m_timeToActivateSeed and the cell test 0x1007EE60 passes (water <= 6,
+    no lava; height and ground always pass for the fire tree) and no village / totem is within the exclusion
+    distance (0x10080430; knowledge stones are not in the model), the seed roots. The game then buries it
+    (0.2 / s, `Seed_state_burying_speed`) and passes a brief in-between state; the model turns it straight into a
+    cycling tree (state 3) whose first active phase starts after the 40 s idle, as seen live. Seed drift (physics
+    0x100DF320) and the at-rest / buried tests are not modelled: seeds stay where they are. totems: DustView's
+    totem dicts (col, row, built). In place; returns the ids that rooted."""
+    rooted = []
+    if not FIRE_SEED_ROOTING:
+        return rooted
+    W = G['W']
+    for t in trees:
+        if t.get('state') != 1:
+            continue
+        t['clock'] = t.get('clock', 0.0) + dt
+        cfg = dict(FIRE_TREE_SEED, **{k: t[k] for k in FIRE_TREE_SEED if k in t})
+        if t['clock'] < cfg['time_to_activate_seed'] or not _tree_cell_ok(W, dict(t, **cfg)):
+            continue
+        near = False
+        for o in totems:
+            d = np.hypot(float(o['col']) - t['col'], float(o['row']) - t['row']) * WORLD_PER_CELL
+            if d < cfg['exclusion_statue'] or (o.get('built') and d < cfg['exclusion_village']):
+                near = True
+                break
+        if near:
+            continue
+        t.update(state=3, clock=0.0, next=t.get('idle', 40.0), active=False, burst=False)
+        rooted.append(t.get('id'))
+    return rooted
+
+
+def fire_tree_wither_step(G, trees, dt=1 / 31, rng=None):
+    """Fire trees wither like the other trees (read 2026-12-18): their cycle state 0x10083540 first runs the generic
+    adult update 0x10080A50, whose cell test 0x1007EE60 fails on any lava or water deeper than 6 (Pyrix_0.ai
+    m_waterThresholdMax 6, m_lavaThresholdMax 0); the tree then goes to state 4 (withering, +0x328) and after
+    m_timeToDegenerateTree (10 s) is replaced by one seed (m_generateSeedsWhenDying 1) at 3-5 world units
+    (m_diffusionRadiusMin / Max). Withering trees are kept with state 4 and do not cycle. In place."""
+    rng = rng if rng is not None else np.random.default_rng()
+    W, born, dead = G['W'], [], []
+    for t in trees:
+        st = t.get('state')
+        if st == 3:
+            cfg = dict(FIRE_TREE_SEED, **{k: t[k] for k in FIRE_TREE_SEED if k in t})
+            if not _tree_cell_ok(W, dict(t, **cfg)):
+                t.update(state=4, wither_clock=0.0, active=False, burst=False)
+        elif st == 4:
+            t['wither_clock'] = t.get('wither_clock', 0.0) + dt
+            if t['wither_clock'] >= t.get('time_to_degenerate_tree', 10.0):
+                dead.append(t)
+                for s in _water_tree_seeds(dict(t, nb_seeds=1, nb_seeds_random=0, diffusion_radius_min=3.0,
+                                                diffusion_radius_max=5.0), rng):
+                    s.update(state=1, clock=0.0)
+                    born.append(s)
+    for t in dead:
+        trees.remove(t)
+    trees.extend(born)
+
+
 WATER_TREE_BLOW_UP_TIME = 5.0   # s in the blow-up state (DustTree +0x288, read live 2026-11-27)
 
 
@@ -494,8 +568,17 @@ def water_tree_step(G, trees, fire_trees=(), dt=1 / 31, rng=None, grid_danger=No
                 dead.append(t)
                 born += _water_tree_seeds(t, rng)
             continue
+        if st == 'withering':                     # state 4 (+0x328): removed after time_to_degenerate_tree, leaving a
+            t['clock'] = t.get('clock', 0.0) + dt   # seed (m_generateSeedsWhenDying 1)
+            if t['clock'] >= t.get('time_to_degenerate_tree', 10.0):
+                dead.append(t)
+                born += _water_tree_seeds(dict(t, nb_seeds_random=0), rng)
+            continue
         if st != 'absorbing':
             continue
+        if not _water_tree_cell_ok(W, t):           # the generic adult update 0x10080A50 runs first in the absorbing
+            t['state'], t['clock'] = 'withering', 0.0   # state (0x1008272B): lava on the cell or water > 20 withers it
+            continue                                 # (read 2026-12-18)
         r2 = t['danger_radius'] ** 2
         t['danger'] = any(_tree_burning(f) and (f['col'] - t['col']) ** 2 + (f['row'] - t['row']) ** 2 <= r2
                           for f in fire_trees) or bool(grid_danger and grid_danger(G, t))
@@ -581,7 +664,7 @@ TREE_FIRE_BASE = 16 + 1    # value added to FireIgnition: [[[0x1017989C]+0x20]+0
 def tree_fire_burst(c6, c7, col, row, block):
     """A fire tree's burst at the end of its burning phase (dustai 0x10082DD0 -> 0x10141550), on the vegetation
     components c6 / c7 in place: each of the 8 neighbouring cells (inside cells 33..478) holding a plant of type t
-    is queued as a vegetation edit (col, row, FireIgnition[t] + 17), and the game applies that as fire flag set
+    is queued as a vegetation edit (col, row, FireIgnition[t] + 17 = + m_randomGridRange 16 + 1, dustai 0x10141550), and the game applies that as fire flag set
     (component 6 bit 6) and fire time = that value (component 7 bits 16-31), seen live 2026-11-27 on Map 6 (type 1:
     57, then the normal fire step; types 2 / 6, FireIgnition 4800: 4817, burned at once). block = the 512-byte
     per-type vegetation table (vegsim.ganja_block; FireIgnition low bytes at +0x00, high bytes at +0x10).
@@ -1046,6 +1129,49 @@ class VillageRepels:
             elif -w > THREAT_LAVA or (fire is not None and int(fire[r, c]) & 0x40):
                 return True
         return False
+
+    def warnings(self, G, totems, tick, fire=None):
+        """Each built village's current warning type, as Village 0x10072930 gives it (read 2026-12-18): the village
+        keeps three threat records {type, flag, timer} at +0x27C / +0x288 / +0x294 = water 0 / lava 1 / fire 2, each
+        on while its last hit is under 3 s old; the answer is the highest record that is on (fire over lava over
+        water), else None (-1 in the game). Used by the script's CountVillageWarnings (Story 6 counts type 2).
+        Sets t['warning'] on every built totem and returns {totem id: type}. The game samples every village; the
+        point pattern follows the running song's size for water and lava / fire as in entries() (model: the idle
+        sweep when that song is not running here)."""
+        dt, ang = 1.0 / self.rate, SWEEP_RATE * tick / self.rate
+        ages = self.__dict__.setdefault('warn_age', {})
+        out = {}
+        for t in totems:
+            if not t.get('built'):
+                t.pop('warning', None)
+                continue
+            tid, col, row = t.get('id'), int(t['col']), int(t['row'])
+            cur = None
+            for typ, kind in ((0, 'water'), (1, 'lava'), (2, 'fire')):
+                song = 'water' if kind == 'water' else 'lava'
+                st = self.state.get((tid, song))
+                size = st['size'] if st is not None and tick < st['end'] else None
+                if kind == 'fire':
+                    hit = fire is not None and self._hits_fire(G, col, row, ang, size, fire)
+                elif kind == 'lava':
+                    hit = self._hits(G, col, row, 'lava', ang, size, None)
+                else:
+                    hit = self._hits(G, col, row, 'water', ang, size, None)
+                age = 0.0 if hit else ages.get((tid, kind), 1e9) + dt
+                ages[(tid, kind)] = age
+                if age < THREAT_MEMORY:
+                    cur = typ
+            t['warning'] = cur
+            out[tid] = cur
+        return out
+
+    def _hits_fire(self, G, col, row, ang, active_size, fire):
+        if active_size is None:
+            R = THREAT_RADIUS_FACTOR * VILLAGE_RADIUS
+            pts = [self._cell(col, row, ang + i * 0.5 * np.pi, R * (1 - 0.25 * i)) for i in range(4)]
+        else:
+            pts = [self._cell(col, row, ang, active_size)]
+        return any(pt is not None and int(fire[pt[1], pt[0]]) & 0x40 for pt in pts)
 
     def sync_bar(self, peak_tick):
         """Put the bars in phase with the game: `peak_tick` is a tick (in the units passed to entries) with a

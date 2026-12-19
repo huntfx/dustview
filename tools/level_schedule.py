@@ -150,6 +150,7 @@ class LevelSchedule:
         self.cinematics_ended = set()                     # CinematicIDs whose Cinematic effect has run its Duration
         self.cinematics = []                              # running cinematics: [id, seconds left]
         self.fire = lambda: None                          # True if anything burns (NoFireOnMap); None = unknown
+        self.path_clear = None                            # f((col, row), (col, row)) -> bool for PathIsClear; None = unknown
         self.rng = random.Random(seed)
         self.time = 0.0
         self.active = []                                  # running effects: dict(effect, timer, target)
@@ -173,6 +174,7 @@ class LevelSchedule:
         self.repel_triggers = []                          # running RepelTrigger effects (forced_songs)
         self.render = [0]                                 # RenderParam: NN.mdf entries switched on, oldest first
         self.render_timed = []                            # [index, seconds left] of RenderParam effects with a Duration
+        self.repel_power_given = 0                        # GiveRepelPower effects run (the model gives every totem both songs)
         self.animal_spawns = []                           # SpawnAnimal effects not yet taken by the model:
                                                           # dict(kind, col, row, count) (tools/creatures.py)
         self.villagers_plant = False                      # SpecieHumanMustModifyVegetation has fired: villages'
@@ -206,7 +208,7 @@ class LevelSchedule:
         import script_conditions
         state = dict(totems=self.totems(), villages=self.villages(t), population=self.population(t),
                      vegetation=self.vegetation(t), fire=self.fire(), flags=self.flags,
-                     cinematics_ended=self.cinematics_ended)
+                     cinematics_ended=self.cinematics_ended, path_clear=self.path_clear)
         return bool(script_conditions.evaluate(c, state, st.setdefault('mem', {}), dt))
 
     # ---------------------------------------------------------------- effects
@@ -316,6 +318,10 @@ class LevelSchedule:
         if name == 'SpecieHumanMustModifyVegetation':     # sets the villager species' flag for good (dustai
             self.villagers_plant = True                   # 0x100A76C0); 1 -> 5 within radius 9 on every level
             self._log('SpecieHumanMustModifyVegetation: villagers now turn type 1 into type 5 (modelled as wanderers)')
+            return
+        if name == 'GiveRepelPower':                      # every statue (0x10200007) learns repel water 0x10400009 and
+            self.repel_power_given += 1                   # repel lava 0x1040000A (dustai 0x100A55D0); Story 13
+            self._log('GiveRepelPower: every totem now knows both repel songs')
             return
         if name == 'SpawnAnimal' and 'species' in e:      # NbAnimals at one cell centre (dustai 0x100A75D0)
             import creatures
@@ -523,6 +529,9 @@ class LevelSchedule:
                 continue
             if name == 'SpecieHumanMustModifyVegetation':   # a flag on the villager species, kept once set
                 self.villagers_plant = True
+                continue
+            if name == 'GiveRepelPower':               # given before the save (the save's totems hold the songs too)
+                self.repel_power_given += 1
                 continue
             if name == 'RenderParam' and 'index' in e:
                 if e.get('duration', -1) < 0:          # permanent switches: replay in firing order

@@ -100,8 +100,12 @@ def _raw(c, state, mem, dt):
             return False
         h = _has_power(t, c.get('power', ''))
         return None if h is None else not h
-    if n == 'KnowledgeAcquired':                  # event-driven in the game (no per-frame method)
-        return ('Knowledge:' + c.get('knowledge', '').upper()) in {f.upper() for f in flags}
+    if n == 'KnowledgeAcquired':
+        # dustai: set by message 0x3B9ACDEA (handler 0x1009C610), sent by the statue's add-song method
+        # 0x1006F2E0 whenever any totem learns a song it did not know (knowledge stone, villager
+        # delivery, GiveRepelPower). Left to the player-action flag: the model gives every totem the
+        # water song by assumption (dustview.with_knowledge), so its totems cannot tell.
+        return ('Knowledge:' + c.get('knowledge', '')).upper() in {f.upper() for f in flags}
     if n == 'CinematicEnd':                       # 0x1009CAA0: last finished cinematic == CinematicID
         cid = c.get('cinematic', -1)
         return cid > -1 and cid in (state.get('cinematics_ended') or set())
@@ -153,6 +157,51 @@ def _raw(c, state, mem, dt):
     if n == 'RandomTime':
         return None                               # the scheduler keeps the random wait
     return None
+
+
+# Villagers' walking limits (Human_0.ai, handed to the pathfinder by SpecieHuman 0x100FE3C0 for PathIsClear):
+# m_navigationTerrainSlopeMin / MaxThreshold -1.8 / 1.8, m_navigationWaterHeightMaxThreshold 1.0.
+HUMAN_SLOPE = 1.8
+HUMAN_WATER_MAX = 1.0
+
+
+def villager_path_clear(G, start, end, water_max=HUMAN_WATER_MAX, slope=HUMAN_SLOPE, margin=64):
+    """Approximate PathIsClear: True if a villager could walk from cell `start` to `end` (col, row) over cells
+    with no lava and water <= water_max, each step (8 neighbours) changing the ground by at most `slope`.
+    The game asks its own pathfinder ([0x1017989C]+0x34) with these limits and also needs the path cost
+    below 10000; the pathfinder's cell size, cost terms (plants, cost tables) and how it measures slope
+    were not read, so this is a stand-in (findings/script-conditions.md). Searches the box around both
+    points plus `margin` cells."""
+    import numpy as np
+    if start is None or end is None:
+        return None
+    T, W = np.asarray(G['T']), np.asarray(G['W'])
+    n = T.shape[0]
+    (c0, r0), (c1, r1) = (int(start[0]), int(start[1])), (int(end[0]), int(end[1]))
+    if not (0 <= c0 < n and 0 <= r0 < n and 0 <= c1 < n and 0 <= r1 < n):
+        return False
+    ra, rb = max(min(r0, r1) - margin, 0), min(max(r0, r1) + margin + 1, n)
+    ca, cb = max(min(c0, c1) - margin, 0), min(max(c0, c1) + margin + 1, n)
+    t, w = T[ra:rb, ca:cb].astype(np.float32), W[ra:rb, ca:cb]
+    ok = (w >= 0) & (w <= water_max)
+    s0, s1 = (r0 - ra, c0 - ca), (r1 - ra, c1 - ca)
+    if not (ok[s0] and ok[s1]):
+        return False
+    reach = np.zeros_like(ok)
+    reach[s0] = True
+    H, Wd = ok.shape
+    moves = [(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
+    while True:
+        new = reach.copy()
+        for dr, dc in moves:          # cell (r, c) from its neighbour (r - dr, c - dc)
+            dst = (slice(max(dr, 0), H + min(dr, 0)), slice(max(dc, 0), Wd + min(dc, 0)))
+            src = (slice(max(-dr, 0), H + min(-dr, 0)), slice(max(-dc, 0), Wd + min(-dc, 0)))
+            new[dst] |= reach[src] & ok[dst] & (np.abs(t[dst] - t[src]) <= slope)
+        if new[s1]:
+            return True
+        if (new == reach).all():
+            return False
+        reach = new
 
 
 def evaluate(cond, state, mem=None, dt=0.0):

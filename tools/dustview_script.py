@@ -84,7 +84,7 @@ def _cond_state(sch, st):
         import script_conditions as sc             # statue / player-action conditions (copy of its memory: no side effects)
         state = dict(totems=sch.totems(), villages=sch.villages(t), population=sch.population(t),
                      vegetation=sch.vegetation(t), fire=sch.fire(), flags=sch.flags,
-                     cinematics_ended=sch.cinematics_ended)
+                     cinematics_ended=sch.cinematics_ended, path_clear=getattr(sch, 'path_clear', None))
         v = sc.evaluate(c, state, dict(st.get('mem') or {}), 0.0)
         return sc.describe(c) + (' (unknown here: false)' if v is None else ''), bool(v)
     except Exception:
