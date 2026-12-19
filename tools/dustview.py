@@ -67,7 +67,8 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
      yellow = raised; markers fade over 8 s; every spot is also logged to data/live/terrain_events_*.log
   Edit tab (model mode): tools View (left-drag pans, click a totem: village on / off, wheel zooms), Sphere (the
      game's own pick-up / drop, tools/sphere.py: left holds pick-up, right holds drop, middle drops everything;
-     material, amounts, discs, mouse strength ramp and carried plants as in the game's code) and
+     material, amounts, discs, mouse strength ramp and carried plants as in the game's code; the cursor draws
+     the sphere as a ball with the game's water / lava / sand texture, growing as it fills) and
      water, sand, rock, lava: left button adds, middle smooths, right removes, wheel (or [ / ]) brush size,
      Ctrl + left-drag pans, Ctrl + wheel zooms. Adding / removing uses the game's own modifiers
      (Add/RemoveWater, Add/RemoveLava at the brush's heat, SoftGround, HardGround); smoothing moves each cell
@@ -2755,6 +2756,84 @@ def draw_text(img, xy, text, colour):
     img.paste(colour, (x, y, x + m.width, y + m.height), m)        # .5 positions it can be 1 px off)
 
 
+# ---------------------------------------------------------------- the sphere tool's ball
+# The game's sphere models and their textures (BinPC archives, found 2026-12-19): water SphereWater.vii /
+# Base_Sphere_WaterBloB00.mta -> 08Water_NMASeq_D (a normal map: the colour comes from the shader, not read, so
+# DustView's water blue lit through it), lava Base_Sphere_Lava00_Blob.mta -> 09LavaDXT5_D (red swirl, drawn as a
+# glow), sand SphereSoftground.vii -> SoftGround.mat (softGround_NM + SmokeMapB_D; DustView uses the ground's
+# own SoftGround_2_D coloured through RampeGround_D, as the terrain shader). Shading, size rule (cube root of the fill) and spin are DustView's.
+SPHERE_TEXTURES = {sphere.WATER: '08Water_NMASeq_D', sphere.LAVA: '09LavaDXT5_D', sphere.SAND: 'SoftGround_2_D'}
+SPHERE_SPIN = 0.05          # turns per second while idle (chosen); m_sphereAbsorbUSpeed 0.4 / ExpelUSpeed 0.55 while used
+_SPHERE_TEX = {}
+
+
+def _sphere_textures():
+    """Load the three textures in the background on first use (the archive index takes a moment)."""
+    if _SPHERE_TEX:
+        return _SPHERE_TEX if 'ready' in _SPHERE_TEX else None
+    _SPHERE_TEX['loading'] = True
+
+    def load():
+        try:
+            import scenery, flowtex
+            for mat, name in SPHERE_TEXTURES.items():
+                if mat == sphere.SAND:                       # ground textures are coloured through RampeGround_D by
+                    soft, _, ramp, _ = flowtex.load_ground_textures()   # their alpha (as the terrain shader)
+                    a = soft[2]                              # the 256 px mip
+                    idx = np.clip((a[..., 3] * 255).astype(int), 0, 255)
+                    _SPHERE_TEX[mat] = np.ascontiguousarray(ramp[idx] / 255).astype(np.float32)
+                    continue
+                _SPHERE_TEX[mat] = scenery.texture(name)
+        except Exception as e:
+            print('sphere textures not loaded:', e, flush=True)
+        _SPHERE_TEX['ready'] = True
+    threading.Thread(target=load, daemon=True).start()
+    return None
+
+
+def sphere_ball(material, radius, phase):
+    """An RGBA picture of the sphere: a lit ball of `radius` px textured with the material's game texture,
+    rotated by `phase` turns. Empty sphere (material None): a faint glass ball."""
+    n = max(2, int(np.ceil(radius)))
+    yy, xx = np.mgrid[-n:n + 1, -n:n + 1].astype(np.float32) + 0.0
+    x, y = xx / radius, yy / radius
+    d2 = x * x + y * y
+    alpha = np.clip((1.0 - np.sqrt(d2)) * radius + 0.5, 0, 1)            # anti-aliased edge
+    z = np.sqrt(np.clip(1 - d2, 0, 1))
+    L = np.array([-0.45, -0.55, 0.70], np.float32); L /= np.linalg.norm(L)
+    tex = (_sphere_textures() or {}).get(material)
+    if tex is not None:
+        u = (np.arctan2(x, np.maximum(z, 1e-3)) / (2 * np.pi) + 0.5 + phase) % 1.0
+        v = np.arccos(np.clip(y, -1, 1)) / np.pi
+        h, w = tex.shape[:2]
+        t = tex[np.minimum((v * h).astype(int), h - 1), np.minimum((u * w).astype(int), w - 1)]
+    else:
+        t = None
+    nx, ny, nz = x, y, z
+    if material == sphere.WATER and t is not None:                        # normal map: tilt the normal
+        nx, ny = nx + (t[..., 0] * 2 - 1) * 0.6, ny + (t[..., 1] * 2 - 1) * 0.6
+        ln = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
+        nx, ny, nz = nx / ln, ny / ln, nz / ln
+    lam = np.clip(nx * L[0] + ny * L[1] + nz * L[2], 0, 1)
+    spec = np.clip(2 * lam * nz - L[2], 0, 1) ** 24                       # highlight towards the viewer
+    if material == sphere.WATER:
+        base = np.array([0.20, 0.50, 0.85], np.float32)
+        rgb = base * (0.35 + 0.75 * lam)[..., None] + 0.9 * spec[..., None]
+        rim = (1 - z) ** 2
+        rgb = rgb + rim[..., None] * np.array([0.3, 0.5, 0.6], np.float32)
+    elif material == sphere.LAVA:
+        glow = t * 2.2 if t is not None else np.array([0.8, 0.2, 0.05], np.float32) * np.ones_like(x)[..., None]
+        rgb = glow + np.array([0.25, 0.04, 0.0], np.float32) * (0.4 + 0.6 * lam)[..., None] + 0.4 * spec[..., None]
+    elif material == sphere.SAND:
+        col = t if t is not None else np.array([0.82, 0.70, 0.45], np.float32) * np.ones_like(x)[..., None]
+        rgb = col * (0.30 + 0.85 * lam)[..., None] + 0.15 * spec[..., None]
+    else:                                                                  # empty: faint glass
+        rgb = np.ones(x.shape + (3,), np.float32) * (0.6 + 0.4 * lam)[..., None] + spec[..., None]
+        alpha = alpha * (0.25 + 0.5 * (1 - z) ** 2 + 0.6 * spec)
+    out = np.dstack([np.clip(rgb, 0, 1) * 255, np.clip(alpha, 0, 1) * 255]).astype(np.uint8)
+    return Image.fromarray(out, 'RGBA')
+
+
 # ---------------------------------------------------------------- window
 def _cores():
     """Logical cores numba may use (NUMBA_NUM_THREADS, by default the CPU's logical core count)."""
@@ -3348,6 +3427,29 @@ class App:
     def empty_sphere(self):
         self.sphere.empty()
         self.dirty = True
+
+    SPHERE_COLOURS = {sphere.WATER: (90, 170, 255), sphere.LAVA: (255, 110, 30), sphere.SAND: (230, 195, 120)}
+
+    def draw_sphere(self, img, dr, cx, cy, r):
+        """The sphere tool's cursor: the game's sphere as a lit ball at the cursor, textured with what it holds
+        (sphere_ball), its size growing with the cube root of the fill (empty: a small glass ball), the amount
+        beside it. Returns the outline colour (the material's, white when empty)."""
+        sp = self.sphere
+        mat, held = sp.material, float(sp.held)
+        colour = self.SPHERE_COLOURS.get(mat, (255, 255, 255))
+        frac = min(1.0, held / max(sp.capacity(), 1e-6)) if mat is not None else 0.0
+        R = max(4.0, r * (0.25 + 0.5 * frac ** (1 / 3)))
+        now = time.time()
+        busy = self.painting is not None
+        speed = (0.4 if self.painting == 1 else 0.55) if busy else SPHERE_SPIN
+        self._sphere_phase = (getattr(self, '_sphere_phase', 0.0) + speed * min(now - getattr(self, '_sphere_t', now), 0.2)) % 1.0
+        self._sphere_t = now
+        ball = sphere_ball(mat, R, self._sphere_phase)
+        img.paste(ball, (int(round(cx - ball.width / 2)), int(round(cy - ball.height / 2))), ball)
+        if mat is not None and held > 0:
+            draw_text(img, (cx + r + 4, cy - 6), '%s %.0f' % (sp.NAMES[mat], held), colour)
+        self.dirty = True                        # keep the ball turning
+        return colour
 
     def sphere_radius(self):
         """The pick-up disc at full strength for what the sphere holds (water when empty), for the outline."""
@@ -4159,7 +4261,10 @@ class App:
             rad = self.emitter_radius if emitter else self.sphere_radius() if self.tool == 'sphere' else self.brush_radius
             cx, cy, r = *self.to_px(y, x), (rad + 0.5) * k
             dr = ImageDraw.Draw(img)
-            dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=TOOL_COLOURS.get(self.tool, (255, 255, 255)), width=1)
+            colour = TOOL_COLOURS.get(self.tool, (255, 255, 255))
+            if self.tool == 'sphere':
+                colour = self.draw_sphere(img, dr, cx, cy, r)
+            dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=colour, width=1)
             if emitter and self.is_model():          # the source a right / middle click would remove / switch
                 s = self.src.nearest_source(int(self.idx_r[y, x]), int(self.idx_c[y, x]))
                 if s is not None:

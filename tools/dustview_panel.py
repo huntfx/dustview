@@ -171,6 +171,8 @@ class ControlPanel:
                     lambda: setattr(app.sphere, 'ramp', self.sphere_ramp.get())).pack(anchor='w', pady=(4, 0))
         self._button(box, 'Empty the sphere', app.empty_sphere).pack(anchor='w', pady=(4, 0))
         ttk.Label(box, text='Hold left to pick up, hold right to drop, middle click drops everything at once. '
+                            'The cursor shows the sphere as a ball textured with what it holds (the game\'s water, lava and '
+                            'sand textures), growing as it fills; a small glass ball when empty. '
                             'What is picked up is chosen as in the game: lava within 5 cells beats water within 8; '
                             'sand within 6 only when the cell under the cursor is dry. The sphere holds one material, '
                             'up to 1,100 water or sand or 2,200 lava. Per frame each cell of a disc gives or gets '
