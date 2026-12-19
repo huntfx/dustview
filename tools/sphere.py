@@ -288,6 +288,18 @@ class Sphere:
         if button == 'absorb':
             mat = pick_material(G, col, row, self.material, float(self.held), self.params)
             if mat is None:
+                f = float(G['W'][row, col])
+                if self.material is not None and self.held >= self.capacity():
+                    self.last = ('waiting', 'full')
+                elif self.material == SAND and f >= MIN_FLUID:
+                    # sand is only taken from a dry centre; slumping sand flows as mud (fluid), so a dug hole
+                    # often holds > 0.1 for a while (findings/ground-writers.md "What gets picked up")
+                    self.last = ('waiting', 'mud / water %.2f under the cursor (sand only from a dry centre)' % f)
+                elif self.material == SAND and f < 0:
+                    self.last = ('waiting', 'lava under the cursor')
+                else:
+                    self.last = ('waiting', 'no %s within reach' % self.NAMES[self.material]
+                                 if self.material is not None else 'nothing to pick up here')
                 return
             rad, _, rate, cap = self.params[mat]
             out = absorb(G, dict(material=mat, col=col, row=row, capacity=cap, radius=rad, rate=rate,
@@ -327,10 +339,13 @@ class Sphere:
 
     def describe(self):
         if self.material is None:
-            return 'sphere empty'
+            return 'sphere empty' + ('\nnot picking up: %s' % self.last[1]
+                                     if self.last is not None and self.last[0] == 'waiting' else '')
         s = 'sphere: %s %.0f / %.0f' % (self.NAMES[self.material], float(self.held), self.capacity())
         if self.material == SAND and self.plants.get('type'):
             s += ', carrying plant type %d' % self.plants['type']
+        if self.last is not None and self.last[0] == 'waiting':
+            s += '\nnot picking up: %s' % self.last[1]
         return s
 
 
@@ -394,7 +409,7 @@ def _hold():
                 sp.frame(G, where, r_, button)
                 if f in (0, 4, 9, 29, 59):
                     print('  %s frame %2d strength %.1f: %s; %s' % (button, f + 1, sp.values.get(button, 0),
-                          'nothing' if sp.last is None else '%.1f' % sp.last[2], sp.describe()))
+                          'nothing' if sp.last is None or sp.last[0] == 'waiting' else '%.1f' % sp.last[2], sp.describe()))
             sp.frame(G, where, r_, None)
 
 

@@ -165,7 +165,7 @@ class ControlPanel:
         box = self.sphere_box = self._section('Sphere (the game\'s rules)', tab_edit)
         self.sphere_box.pack_forget()            # shown instead of the brush while the sphere tool is picked
         self.sphere_text = tk.StringVar()
-        ttk.Label(box, textvariable=self.sphere_text).pack(anchor='w')
+        ttk.Label(box, textvariable=self.sphere_text, wraplength=240, justify='left').pack(fill='x')
         self.sphere_ramp = tk.BooleanVar(value=app.sphere.ramp)
         self._check(box, 'Mouse ramp (strength rises 0.1 per frame)', self.sphere_ramp,
                     lambda: setattr(app.sphere, 'ramp', self.sphere_ramp.get())).pack(anchor='w', pady=(4, 0))

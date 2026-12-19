@@ -68,7 +68,8 @@ Views (panel only): natural, height, water depth, lava temperature, sediment, fl
   Edit tab (model mode): tools View (left-drag pans, click a totem: village on / off, wheel zooms), Sphere (the
      game's own pick-up / drop, tools/sphere.py: left holds pick-up, right holds drop, middle drops everything;
      material, amounts, discs, mouse strength ramp and carried plants as in the game's code; the cursor draws
-     the sphere as a ball with the game's water / lava / sand texture, growing as it fills) and
+     the sphere as a ball with the game's water / lava / sand texture, growing as it fills, no outline circle;
+     the ball stays inside the level's cursor limit, or the simulated area where a level has none) and
      water, sand, rock, lava: left button adds, middle smooths, right removes, wheel (or [ / ]) brush size,
      Ctrl + left-drag pans, Ctrl + wheel zooms. Adding / removing uses the game's own modifiers
      (Add/RemoveWater, Add/RemoveLava at the brush's heat, SoftGround, HardGround); smoothing moves each cell
@@ -2976,8 +2977,9 @@ class App:
         self.flow_on, self.flow, self.flow_drawn = True, None, 0.0
         self.flow_time, self.flow_clock = 0.0, time.time()   # flow texture time: runs with the simulation
         self.texture, self.tex_read = 'wp_foam_nofade', None   # engine texture view: entry, cell readout
-        self.tool, self.brush_radius, self.brush_strength = 'inspect', 6, 10.0   # editing (model mode)
-        self.sphere = sphere.Sphere()                    # the sphere tool's contents (kept between strokes)
+        self.tool, self.brush_radius, self.brush_strength = 'sphere', 6, 10.0    # editing (model mode); starts on the Sphere tool
+        self.sphere = sphere.Sphere(ramp=False)          # the sphere tool's contents (kept between strokes); no mouse
+        # ramp by default (user's choice: feels better; the ramp is inferred and makes sand pick-up stall more)
         self.sphere_release = time.time()
         self.lava_temperature = LAVA_BRUSH_DEFAULT       # brush (simulator units)
         self.vent_temperature = LAVA_TEMPERATURE         # new lava vents
@@ -2993,7 +2995,7 @@ class App:
         self.show_water = self.show_lava = True          # natural view layers (View tab "Layers"; App.view_frame)
         self.show_sand = self.show_rock = True
         self._layer_cache = None                         # ((frame id, layers off), filtered frame)
-        self.show_limit = True                           # the game's cursor limit (tools/offmap.py), outside dimmed
+        self.show_limit = False                          # the game's cursor limit (tools/offmap.py), outside dimmed; off by default: the sphere stops at it
         self.show_scenery = True                         # the level's island / cliff meshes (tools/scenery.py)
         self._scenery = None
         self._limit_masks, self._limit_px = {}, None     # (level, flip, rotate) -> display mask; screen-size cache
@@ -3377,6 +3379,7 @@ class App:
     def stop_paint(self):
         if self.painting is not None and self.tool == 'sphere':
             self.sphere_release = time.time()
+            self.sphere.last = None              # the panel's "not picking up" note ends with the stroke
         self.painting = None
         self.slice_drag = None
 
@@ -3921,8 +3924,30 @@ class App:
             self.toggle_totem(best)
 
     def set_mouse(self, m):
+        if m is not None and self.tool == 'sphere':
+            m = self.sphere_bound(m)
         self.mouse = m
         self.update_info()
+
+    def sphere_bound(self, m):
+        """The sphere tool's cursor kept inside the map: the nearest cell the game's cursor can reach on this
+        level (the yellow cursor limit, cursor_limit_mask), or inside the simulated area (the fixed border band
+        excluded) where the level has no limit data. m and the result are display cells (y, x)."""
+        y, x = m
+        mask = self.cursor_limit_mask()
+        if mask is None:
+            lo, hi = dustsim.RING[0] + 1, dustsim.RING[1] - 1      # same range in every orientation
+            return (min(hi, max(lo, y)), min(hi, max(lo, x)))
+        if mask[y, x]:
+            return m
+        cache = getattr(self, '_sphere_reach', None)
+        if cache is None or cache[0] is not mask:
+            cache = self._sphere_reach = (mask, np.argwhere(mask))
+        pts = cache[1]
+        if not len(pts):
+            return m
+        i = int(np.argmin((pts[:, 0] - y) ** 2 + (pts[:, 1] - x) ** 2))
+        return (int(pts[i, 0]), int(pts[i, 1]))
 
     def screenshot(self):
         if getattr(self, 'last_image', None) is not None:
@@ -4299,8 +4324,9 @@ class App:
             dr = ImageDraw.Draw(img)
             colour = TOOL_COLOURS.get(self.tool, (255, 255, 255))
             if self.tool == 'sphere':
-                colour = self.draw_sphere(img, dr, cx, cy, r)
-            dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=colour, width=1)
+                self.draw_sphere(img, dr, cx, cy, r)     # the ball alone, no outline circle
+            else:
+                dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=colour, width=1)
             if emitter and self.is_model():          # the source a right / middle click would remove / switch
                 s = self.src.nearest_source(int(self.idx_r[y, x]), int(self.idx_c[y, x]))
                 if s is not None:
