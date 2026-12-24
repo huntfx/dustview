@@ -1063,6 +1063,13 @@ class ModelSource(Source):
                 extra = self._creature_step(G, extra)
             if VILLAGE_STEP != 'off' and self.totems:
                 self._village_step(G, extra)
+            if extra is not None:                # rooted trees keep their own cell free of plants (the game's
+                bare = dustsim.tree_cells_kept_bare(self.fire_trees, self.water_trees, self.bang_trees)  # (col, row,
+                if bare:                         # 0) edit every frame, dustsim.tree_cell_clear; after the plant
+                    if extra is self.extra:      # step, as live reads show those cells bare)
+                        extra = extra.copy()
+                    for c, r in bare:
+                        dustsim.tree_cell_clear(extra[6], extra[7], c, r)
             with self.lock:
                 self.G, self.tick, self.sources = G, self.tick + 1, srcs
                 self.level_sources, self.off_sources = level, off
@@ -4206,16 +4213,17 @@ class App:
                 dr.rectangle([cx - r, cy - r, cx + r, cy + r], outline=colour, width=2)
                 dr.text((cx + r + 2, cy + 2), totem_label(t), fill=colour)
         trees = getattr(self.src, 'fire_trees', None) if self.overlay else None
-        if trees:                                # fire trees: red while removing water (disc), dark red idle, grey state 1
-            dr = ImageDraw.Draw(img)
+        if trees:                                # fire trees: red while removing water (disc), dark red idle, grey state 1;
+            dr = ImageDraw.Draw(img)             # growing / withering drawn at the game's model size (fire_tree_scale)
             if not self.is_model():              # live: active = in this tick's list (the objects are read every few s)
                 on = {(int(e['col']), int(e['row'])) for e in (getattr(self.src, 'entries', None) or []) if e.get('type') == 4}
                 trees = [dict(t, active=(t['col'], t['row']) in on) for t in trees]
             for t in list(trees):
                 y, x = self.cell_to_disp[int(t['row']), int(t['col'])]
                 cx, cy = self.to_px(y, x)
-                colour = (255, 70, 40) if t.get('active') else ((170, 40, 30) if t.get('state') == 3 else (130, 130, 130))
-                r = 3 * self.scale
+                colour = (255, 70, 40) if t.get('active') else ((170, 40, 30) if t.get('state') in (2, 3, 4)
+                                                                 else (130, 130, 130))
+                r = max(1.0, 3 * self.scale * dustsim.fire_tree_scale(t))
                 dr.polygon([(cx, cy - r), (cx - r, cy + r), (cx + r, cy + r)], outline=colour)
                 if t.get('active'):
                     rr = t['size'] * k

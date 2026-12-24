@@ -557,11 +557,18 @@ def fire_tree_seed_step(G, trees, dt=1 / 31, totems=(), stones=(), surfaces=None
     """Fire-tree seeds (state 1) as the seed state 0x10081060 runs them (seed_step: sinking into sand, floating,
     rooting once buried; findings/water-lava-sim.md "Seeds: sinking, floating, rooting"). The other tests: the cell
     test 0x1007EE60 (water <= 6, no lava; height and ground always pass for the fire tree) and no village / totem /
-    knowledge stone within the exclusion distance (0x10080430: 15 / 7 / 4 world units). The game then passes a brief
-    in-between state; the model turns it straight into a cycling tree (state 3) whose first active phase starts
-    after the 40 s idle, as seen live. totems: DustView's totem dicts (col, row, built); stones:
-    sav_sources.knowledge_stones dicts (col, row). In place; returns the ids that rooted."""
+    knowledge stone within the exclusion distance (0x10080430: 15 / 7 / 4 world units). A rooted seed then grows
+    (state 2, update 0x10080990, read 2026-12-24) for m_timeToGrowTree (10 s), its model scaled from 0.1 to 1
+    (fire_tree_scale), and only then starts the burning cycle (state 3) with the 40 s idle first: the first burn
+    comes 50 s after rooting. A growing tree hit by a blast ('hit', the danger flag +0x35C bit 2, acted on only by
+    the adult update) goes off on its first adult frame (bang_tree_step). totems: DustView's totem dicts (col, row,
+    built); stones: sav_sources.knowledge_stones dicts (col, row). In place; returns the ids that rooted."""
     rooted = []
+    for t in trees:                              # growing (state 2): only a timer, no cell test (0x10080990)
+        if t.get('state') == 2:
+            t['clock'] = t.get('clock', 0.0) + dt
+            if t['clock'] >= t.get('time_to_grow_tree', 10.0):
+                t.update(state=3, clock=0.0, next=t.get('idle', 40.0), active=False, burst=False)
     if not FIRE_SEED_ROOTING or not any(t.get('state') == 1 for t in trees):
         return rooted
     W = G['W']
@@ -582,9 +589,23 @@ def fire_tree_seed_step(G, trees, dt=1 / 31, totems=(), stones=(), surfaces=None
             return all(np.hypot(float(o['col']) - t['col'], float(o['row']) - t['row']) * WORLD_PER_CELL
                        >= cfg['exclusion_stone'] for o in stones)
         if seed_step(G, t, 'fire', dt, can_root, surfaces):
-            t.update(state=3, clock=0.0, next=t.get('idle', 40.0), active=False, burst=False)
+            t.update(state=2, clock=0.0, active=False, burst=False)
             rooted.append(t.get('id'))
     return rooted
+
+
+def fire_tree_scale(t):
+    """Size of a fire tree's model relative to full size, as its visual component sets it (dustai 0x100CB010 on a
+    state change, 0x100CB360 / 0x100D1D60 per frame; read 2026-12-24): growing (state 2) 0.1 + 0.9 x clock /
+    m_timeToGrowTree; withering (state 4) set to 1 on entering, then -0.9 / m_timeToDegenerateTree per second, so
+    1 -> 0.1 over 10 s before the tree is removed; seed and adult 1 (the seed is a separate, small model)."""
+    st = t.get('state')
+    if st == 2:
+        return 0.1 + 0.9 * min(max(t.get('clock', 0.0) / t.get('time_to_grow_tree', 10.0), 0.0), 1.0)
+    if st == 4:
+        c = t.get('wither_clock', t.get('clock', 0.0))
+        return max(1.0 - 0.9 * c / t.get('time_to_degenerate_tree', 10.0), 0.1)
+    return 1.0
 
 
 def fire_tree_wither_step(G, trees, dt=1 / 31, rng=None):
@@ -768,7 +789,7 @@ def tree_fire_burst(c6, c7, col, row, block):
     per-type vegetation table (vegsim.ganja_block; FireIgnition low bytes at +0x00, high bytes at +0x10).
     Returns the number of cells lit."""
     n = 0
-    for dr in (-1, 0, 1):
+    for dr in (-1, 0, 1):  # (the tree's own cell is kept bare separately: tree_cell_clear)
         for dc in (-1, 0, 1):
             c, r = int(col) + dc, int(row) + dr
             if (dc or dr) and 33 <= c < 479 and 33 <= r < 479:
@@ -779,6 +800,34 @@ def tree_fire_burst(c6, c7, col, row, block):
                     c7[r, c] = np.uint32((int(c7[r, c]) & 0xFFFF) | (min(v, 0xFFFF) << 16))
                     n += 1
     return n
+
+
+TREE_BARE_STATES = {'fire': (2, 3, 4, 5), 'water': ('growing', 'absorbing', 'withering'),
+                    'bang': ('growing', 'adult', 'ending')}
+# States whose per-frame update calls dustai 0x1007EBD0 (read 2026-12-24): growing 0x10080990, adult 0x10080A50 (run
+# first by the fire tree's burning cycle 0x10083540 and the water tree's absorbing state 0x10082720), flowering
+# 0x10080BC0 (until its time is up) and withering 0x10080C90. Seeds, exploding / blow-up states do not.
+
+
+def tree_cells_kept_bare(fire_trees=(), water_trees=(), bang_trees=()):
+    """(col, row) of every tree that keeps its own cell free of plants this frame (TREE_BARE_STATES)."""
+    out = []
+    for lst, kind in ((fire_trees, 'fire'), (water_trees, 'water'), (bang_trees, 'bang')):
+        states = TREE_BARE_STATES[kind]
+        out += [(int(t['col']), int(t['row'])) for t in lst if t.get('state') in states]
+    return out
+
+
+def tree_cell_clear(c6, c7, col, row):
+    """A rooted tree keeps its own cell bare (read 2026-12-24): every frame dustai 0x1007EBD0 queues
+    (col, row, 0) through 0x101416C0 (species id 0 -> plant type 0) on the cell-list manager's plant-type list
+    (M+0x08, push 0x10140B50), and the manager's drain 0x100DC610 applies it as component 6 low byte := 0 (no plant,
+    status / fire / burned bits cleared; random nibble and higher bits, e.g. the die bit 12, kept) and component 7
+    := 0 (vegetation and fire time). On c6 / c7 in place."""
+    c, r = int(col), int(row)
+    if 0 <= r < c6.shape[0] and 0 <= c < c6.shape[1]:
+        c6[r, c] = np.uint32(int(c6[r, c]) & 0xFFFFFF00)
+        c7[r, c] = np.uint32(0)
 
 
 # ---------------------------------------------------------------- game-side grid edits (findings/ground-writers.md)
@@ -1048,7 +1097,7 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
     no life time (-1 in every save). State 'ending' (4) trees are kept as they are (not modelled)."""
     rng = rng if rng is not None else np.random.default_rng()
     T = G['T']
-    blasts, born, gone = [], [], []
+    blasts, born, gone, fire_born = [], [], [], []
     surfaces = seed_surfaces(G) if any(t.get('state') == 'seed' for t in trees) else None
     for t in trees:
         st = t.get('state')
@@ -1088,10 +1137,16 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
                     continue
                 if o.get('state') in ('seed', 1):
                     gone.append(o)
-                elif kind == 'bang':
-                    o['hit'] = True
+                elif kind == 'bang' or (kind == 'fire' and o.get('state') == 2):
+                    o['hit'] = True                    # growing fire tree: goes off once grown (adult update)
                 elif o.get('state') not in ('exploding',):
                     o['state'], o['explode_clock'] = 'exploding', 0.0   # delay 0: next frame, then removed
+                    if kind == 'fire':                 # exploding state's enter 0x10080590 -> slot +0xD4
+                        fire_born += _fire_tree_thrown_seed(o, rng)   # 0x1007F880: throws one seed (2026-12-24)
+    for o in fire_trees:                               # hit while growing, now grown: the adult update sees the flag
+        if o.get('hit') and o.get('state') == 3:
+            o.update(state='exploding', explode_clock=0.0, hit=False, active=False)
+            fire_born += _fire_tree_thrown_seed(o, rng)
     for lst, life in ((fire_trees, 1.0), (water_trees, 5.0)):
         for o in list(lst):
             if o.get('state') == 'exploding':
@@ -1102,10 +1157,24 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
         for lst in (trees, fire_trees, water_trees):
             if o in lst:
                 lst.remove(o)
+    if fire_born:
+        fire_trees.extend(fire_born)
     for s in born:
         s.update(state='seed', clock=0.0, danger_timer=0.0, danger=False, hit=False)
     trees.extend(born)
     return [(t['col'], t['row']) for t in blasts]
+
+
+def _fire_tree_thrown_seed(t, rng):
+    """The one seed a fire tree throws when it enters the exploding state (dustai 0x1007F4F0(1): m_nbSeedsForEachPeriod
+    1 + random 0, thrown at m_seedEjectionAngle 20 +- 10 degrees, strength 20 +- 20; Pyrix_0.ai). The flight is not
+    modelled: the seed is placed 3-5 world units away like a withered tree's seed (m_diffusionRadiusMin / Max)."""
+    out = _water_tree_seeds(dict(t, nb_seeds=1, nb_seeds_random=0, diffusion_radius_min=3.0,
+                                 diffusion_radius_max=5.0), rng)
+    for s in out:
+        s.update(state=1, clock=0.0, hit=False)
+        s.pop('explode_clock', None)
+    return out
 
 
 def typed_fluid_args(e):

@@ -252,7 +252,12 @@ def totems(p, delta=None):
 
 # ---------------------------------------------------------------- fire trees (Map 6)
 FIRE_TREE_VTABLES = (0x1015D7F8, 0x1015D7EC)     # +0, +4 of the tree object (0x468 bytes, constructor 0x10082C40)
-FIRE_TREE_STATES = {0x1015D9DC: 3, 0x1015D34C: 1}  # state object vtable -> state id (vtable slot 1 returns it)
+FIRE_TREE_STATES = {0x1015D34C: 1, 0x1015D260: 2, 0x1015D9DC: 3, 0x1015D2C0: 4, 0x1015D2A0: 5,
+                    0x1015D2E0: 'exploding', 0x1015D9FC: 7}
+# state object vtable -> state id (vtable slot 1 returns it; read 2026-12-24 from the constructors 0x1007E790 /
+# 0x10082C40): 1 seed (+0x2A4), 2 growing (+0x308), 3 burning cycle (+0x444), 4 withering (+0x328), 5 flowering
+# (+0x334, never entered by fire trees: m_secondBetweenSeedsGeneration -1), 6 exploding (+0x344; named as
+# dustsim.bang_tree_step names it), 7 one-frame burst state (+0x45C, only set by id from loading)
 
 
 def fire_trees(p, delta=None):
