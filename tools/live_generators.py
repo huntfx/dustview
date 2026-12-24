@@ -296,7 +296,8 @@ WATER_TREE_FIELDS = ('max_quantity', 'generation_speed', 'absorption_radius', 'a
                      'absorption_factor', 'rejection_radius', 'rejection_speed', 'quantity_to_blow_up',
                      'blow_up_rejection_speed', 'danger_radius')   # +0x360 .. +0x388 (m_water... names, dustai 0x10081C8E)
 WATER_TREE_STATE_VTABLES = {0x1015D780: 'absorbing', 0x1015D7A0: 'blow_up'}  # state objects at +0x3B4 / +0x3C8
-TREE_STATE_VTABLES = {0x1015D34C: 'seed', 0x1015D260: 'growing'}   # DustTree states 1 (SEED) and 2 (growing, 15 s)
+TREE_STATE_VTABLES = {0x1015D34C: 'seed', 0x1015D260: 'growing', 0x1015D2C0: 'withering'}
+# DustTree states 1 (SEED), 2 (growing, 15 s) and 4 (withering, 10 s, then a seed)
 TREE_SETTINGS = (('time_to_activate_seed', 0x228, 'f'), ('time_to_grow_tree', 0x22C, 'f'),
                  ('explosion_duration', 0x288, 'f'), ('nb_seeds', 0x210, 'i'), ('nb_seeds_random', 0x214, 'i'),
                  ('diffusion_radius_min', 0x21C, 'f'), ('diffusion_radius_max', 0x220, 'f'),
@@ -306,7 +307,8 @@ TREE_SETTINGS = (('time_to_activate_seed', 0x228, 'f'), ('time_to_grow_tree', 0x
 def water_trees(p, delta=None):
     """Live water trees (class DustAi::Figuier, decoded 2026-11-27, findings/water-lava-sim.md "Water trees"):
     grid cell +0x144 / +0x148, class settings +0x360..+0x388 (WATER_TREE_FIELDS), +0x39C water stored, +0x3D4 bits
-    (0 danger: pours instead of drinking, 1 absorbed this frame, 2 store ran out while pouring, 3 generated).
+    (0 danger: pours instead of drinking, 1 absorbed this frame, 2 store ran out while pouring, 3 generated),
+    +0x35C bit 2 hit by an explosive tree's blast (acted on in the absorbing state: blow-up).
     The current state is the state object that the tree's +0x2A0 points at (absorbing / blow_up / other)."""
     delta = dustai_delta(p) if delta is None else delta
     out = []
@@ -323,6 +325,7 @@ def water_trees(p, delta=None):
         d['stored'] = struct.unpack_from('<f', raw, 0x39C)[0]
         bits = struct.unpack_from('<I', raw, 0x3D4)[0]
         d.update(bits=bits, danger=bool(bits & 1))
+        d['hit'] = bool(struct.unpack_from('<I', raw, 0x35C)[0] & 4)   # hit by a blast (DustTree +0x35C bit 2)
         sub = struct.unpack_from('<I', raw, 0x2A0)[0]
         st = 'none'
         if sub == a + 0x3B4:

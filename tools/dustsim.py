@@ -659,6 +659,10 @@ def water_tree_step(G, trees, fire_trees=(), dt=1 / 31, rng=None, grid_danger=No
     deeper than its size 3, i.e. after 15 s at rest on sand at least 3 thick) with the cell test 0x1007EE60 (no
     lava, |fluid| <= water_threshold_max 20; no exclusions for the water tree). Growing (state 2, 0x10080990):
     time_to_grow_tree (15 s), then absorbing with an empty store.
+    Hit by an explosive tree's blast (t['hit'], set by bang_tree_step; +0x35C bit 2): only the absorbing state acts
+    on it, through the generic adult update with m_explosionDelay 0, and the water tree's exploding state is its
+    blow-up state (slot 61 -> +0x3C8), so a hit tree blows up like a full one: pours what it holds, then leaves its
+    seed. A growing tree keeps the flag and blows up on its first absorbing frame; a withering one ignores it.
     Trees are mutated in place; rng (numpy Generator) picks the seed positions."""
     out = []
     W, sed = G['W'], G['sed']
@@ -693,9 +697,13 @@ def water_tree_step(G, trees, fire_trees=(), dt=1 / 31, rng=None, grid_danger=No
             continue
         if st != 'absorbing':
             continue
-        if not _water_tree_cell_ok(W, t):           # the generic adult update 0x10080A50 runs first in the absorbing
-            t['state'], t['clock'] = 'withering', 0.0   # state (0x1008272B): lava on the cell or water > 20 withers it
-            continue                                 # (read 2026-12-18)
+        if t.get('hit'):                             # the generic adult update 0x10080A50 runs first in the absorbing
+            t['state'], t['blow_clock'] = 'blow_up', 0.0   # state (0x1008272B): hit by a blast (+0x35C bit 2) with
+            t['hit'] = False                         # m_explosionDelay 0 -> slot 61 = the blow-up state (+0x3C8), no
+            # wither test; the rest of the absorbing update still runs this one frame (read 2026-12-24)
+        elif not _water_tree_cell_ok(W, t):          # lava on the cell or water > 20 withers it (read 2026-12-18)
+            t['state'], t['clock'] = 'withering', 0.0
+            continue
         r2 = t['danger_radius'] ** 2
         t['danger'] = any(_tree_burning(f) and (f['col'] - t['col']) ** 2 + (f['row'] - t['row']) ** 2 <= r2
                           for f in fire_trees) or bool(grid_danger and grid_danger(G, t))
@@ -706,7 +714,7 @@ def water_tree_step(G, trees, fire_trees=(), dt=1 / 31, rng=None, grid_danger=No
         t['stored'] += min(t['generation_speed'] * dt, room)
         t['absorbed'] = _water_tree_absorb(W, sed, t)
         t['stored'] += t['absorbed']
-        if t['stored'] > t['quantity_to_blow_up']:
+        if t['stored'] > t['quantity_to_blow_up'] and t['state'] != 'blow_up':
             t['state'], t['blow_clock'] = 'blow_up', 0.0
     for t in dead:
         trees.remove(t)
@@ -735,7 +743,8 @@ def _water_tree_seeds(t, rng):
         s = {k2: v for k2, v in t.items() if k2 not in ('address', 'blow_clock', 'danger_cell', 'bits', 'state_clock',
                                                          'bury_h', 'bury_ratio', 'buried', 'phys', 'vx', 'vy')}
         s.update(id='%s.s%d' % (t['id'], k), x=x, y=y, col=int(256 + 2 * x / 3), row=int(256 + 2 * y / 3),
-                 state='seed', clock=0.0, stored=0.0, danger=False, poured=0.0, absorbed=0.0, phys=1, vx=0.0, vy=0.0)
+                 state='seed', clock=0.0, stored=0.0, danger=False, hit=False, poured=0.0, absorbed=0.0, phys=1,
+                 vx=0.0, vy=0.0)                         # a new entity: no hit flag from its parent
         out.append(s)
     return out
 
@@ -1088,9 +1097,11 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
     explosion_delay (0.2 s) the tree switches to exploding. Entering the exploding state (0x10080590 -> 0x1007E090):
     one seed thrown (0x1007F4F0(1): ejection physics not modelled, the seed is placed 2-2.7 cells away like a
     water tree's seed), the crater (bang_tree_hole), and every entity within entities_perception_radius is hit
-    (0x1007DC70): seeds are removed, rooted trees of any kind get the hit flag (fire / water trees have
-    explosion_delay 0, so they go a frame later: a fire tree is removed after 1 s, a water tree after 5 s with its
-    store, nothing poured; other entity kinds would be removed too, not modelled). The exploding tree is removed
+    (0x1007DC70): seeds are removed, rooted trees of any kind get the hit flag, which only the adult update acts on
+    (growing trees go off once grown, withering ones never do). Fire / water trees have explosion_delay 0, so an
+    adult goes at once: a fire tree throws a seed and is removed after 1 s; a water tree enters its own blow-up
+    state (its exploding-state slot 61 returns +0x3C8: pours its store at 300 / s for 5 s, then scatters one seed,
+    water_tree_step; read 2026-12-24). Other entity kinds would be removed too, not modelled. The exploding tree is removed
     after explosion_duration (1 s). Seeds: seed_step (sink into sand, float, root once buried deeper than their size
     1, i.e. 5 s at rest on sand at least 1 thick) with the cell test (water and lava <= 5; no exclusions); the
     thrown seed's flight is not modelled. They grow for time_to_grow_tree (10 s), then are adults with
@@ -1137,8 +1148,12 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
                     continue
                 if o.get('state') in ('seed', 1):
                     gone.append(o)
-                elif kind == 'bang' or (kind == 'fire' and o.get('state') == 2):
-                    o['hit'] = True                    # growing fire tree: goes off once grown (adult update)
+                elif kind == 'bang' or o.get('state') in (2, 4, 'growing', 'withering'):
+                    o['hit'] = True                    # only the adult update acts on the flag (0x10080A50): a growing
+                    # tree goes off once grown; a withering one (0x10080C90) never does and still leaves its seed
+                elif kind == 'water':                  # its exploding-state slot 61 (0x10081540) is the blow-up state
+                    if o.get('state') == 'absorbing':  # +0x3C8: pours its store at 300 / s for 5 s, then scatters its
+                        o['state'], o['blow_clock'] = 'blow_up', 0.0   # seed (leave 0x10082840) in water_tree_step
                 elif o.get('state') not in ('exploding',):
                     o['state'], o['explode_clock'] = 'exploding', 0.0   # delay 0: next frame, then removed
                     if kind == 'fire':                 # exploding state's enter 0x10080590 -> slot +0xD4
@@ -1147,12 +1162,11 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
         if o.get('hit') and o.get('state') == 3:
             o.update(state='exploding', explode_clock=0.0, hit=False, active=False)
             fire_born += _fire_tree_thrown_seed(o, rng)
-    for lst, life in ((fire_trees, 1.0), (water_trees, 5.0)):
-        for o in list(lst):
-            if o.get('state') == 'exploding':
-                o['explode_clock'] = o.get('explode_clock', 0.0) + dt
-                if o['explode_clock'] >= o.get('explosion_duration', life):
-                    lst.remove(o)
+    for o in list(fire_trees):
+        if o.get('state') == 'exploding':
+            o['explode_clock'] = o.get('explode_clock', 0.0) + dt
+            if o['explode_clock'] >= o.get('explosion_duration', 1.0):
+                fire_trees.remove(o)
     for o in gone:
         for lst in (trees, fire_trees, water_trees):
             if o in lst:
