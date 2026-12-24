@@ -452,42 +452,138 @@ FIRE_TREE_SEED = dict(time_to_activate_seed=10.0, water_threshold_max=6.0, lava_
 # VILLAGE 15 / ROCK (knowledge stone) 4 / STATUE 7 world units (1.5 per cell).
 
 
-FIRE_SEED_ROOTING = False
-# Off by default (2026-12-18): something unread holds seeds back. Of the 15 fire-tree seeds in profile_01 MAP_05 /
-# 06 / 07 (105-1,532 s old), 5 float on water > 6 (cell test fails) and 8 of the other 10 lie within 5 world units of
-# another fire tree (no spacing rule in the code: m_vitalSpace is only a debug readout); this would root them at once.
+FIRE_SEED_ROOTING = True
+# On since 2026-12-24: what held seeds back was the bury rule (seed_step). Of the 15 fire-tree seeds in profile_01
+# MAP_05 / 06 / 07, 4 float, 1 lies in water > 6 and 9 rest on sand thinner than the seed's size (3.79), so they can
+# never bury; one (MAP_05 (269,335)) is buried and passes every test read (findings/water-lava-sim.md "Seeds").
+
+# Seeds (state 1 of every DustTree), read 2026-12-24 (findings/water-lava-sim.md "Seeds: sinking, floating, rooting").
+# Size the bury test measures against (slot +0xB8, 0x10062600: an engine-side record of the entity's current visual,
+# +0x1C; not readable offline): from the saves, sand under a sunk seed / its buried ratio, 19 seeds, within 0.1 %.
+SEED_BURY_SIZE = {'fire': 3.79, 'water': 3.0, 'bang': 1.0}
+# m_seedPhysicParameters (Pyrix_0.ai, FiguierBarrique_0.ai, Bombarde_0.ai: the same for all three):
+SEED_RADIUS = 1.0               # m_radius
+SEED_FLUID_DRAG = 2.0           # m_fluidDragCoeff (squared in the floating state)
+SEED_FLUID_FRICTION = 1.0       # m_fluidFrictionModifier
+SEED_FLOAT_BURIED_MAX = 0.5     # m_stopRollingBuriedRatioThreshold: a seed buried deeper than this stays at rest
+SEED_TIME_TO_ACTIVATE = 10.0    # m_timeToActivateSeed: sinking speed = 2 x radius / this (0.2 per second)
 
 
-def fire_tree_seed_step(G, trees, dt=1 / 31, totems=()):
-    """Fire-tree seeds (state 1) rooting, as the seed state 0x10081060 decides it (findings/water-lava-sim.md
-    "Fire trees"): clock += dt; once clock >= m_timeToActivateSeed and the cell test 0x1007EE60 passes (water <= 6,
-    no lava; height and ground always pass for the fire tree) and no village / totem is within the exclusion
-    distance (0x10080430; knowledge stones are not in the model), the seed roots. The game then buries it
-    (0.2 / s, `Seed_state_burying_speed`) and passes a brief in-between state; the model turns it straight into a
-    cycling tree (state 3) whose first active phase starts after the 40 s idle, as seen live. Seed drift (physics
-    0x100DF320) and the at-rest / buried tests are not modelled: seeds stay where they are. totems: DustView's
-    totem dicts (col, row, built). In place; returns the ids that rooted."""
+def seed_surfaces(G):
+    """(rock top, fluid surface) grids the seed code samples: dustai 0x10142BF0 interpolates ground - sand
+    (component 0 - component 1, per cell 0x10142610), 0x10142E30 ground + |fluid|; both with the same triangle
+    interpolation as ground_at. Work out once per tick and pass to seed_step."""
+    return ((G['T'] - G['soft']).astype(np.float32), (G['T'] + np.abs(G['W'])).astype(np.float32))
+
+
+def seed_xy(t):
+    """A seed's world position: its own 'x' / 'y' if it has them, else the centre of its cell."""
+    if 'x' in t and 'y' in t:
+        return float(t['x']), float(t['y'])
+    return cell_centre(int(t['col'])), cell_centre(int(t['row']))
+
+
+def seed_step(G, t, kind, dt, can_root, surfaces=None):
+    """One frame of a tree seed (DustTree state 1) as dustai runs it (read 2026-12-24); returns True on the frame it
+    roots. kind: 'fire' / 'water' / 'bang' (picks the bury size); can_root(): the seed state's other tests (cell test
+    0x1007EE60, exclusion 0x10080430), checked at the seed's cell after it moved. surfaces: seed_surfaces(G).
+    Per frame, in the game's order:
+    1. Ground following (DustEntity update 0x100650A0 -> slot +0xB0 0x1007EC00 -> 0x10056340, height mode 0, set by
+       the seed state's enter 0x10080730): the stored height h only ever drops to the ground under the seed
+       (h = min(h, ground) when the ground is above 0), and z = max(h, rock top): a seed sinks through sand, never
+       into rock. h starts at the ground where the seed appears (attach 0x10056690 -> 0x100564D0).
+    2. Bury test (slot +0xD0, 0x10056170): depth = max(ground - z, 0), buried when depth > m_buryPercentage (1) x size,
+       ratio = depth / size (tree +0x1E0, saved at +0x11C).
+    3. Physics (0x10080EB0 -> 0x100DF320, a state machine on the seed's physics block; 'phys' = its state word):
+       1 at rest (0x100DE3F0): stays at rest while ratio > 0.5; else floats (4) when the fluid surface is above z
+       and the fluid at the point is deeper than the radius (water: density 25 / (4/3 pi) < 1000; lava: < 100000, so
+       on lava too). The rolling (2) and moving (3) states are not modelled (a seed at rest never starts rolling by
+       gravity alone: that needs a frame's speed > m_stopRollingSpeedThreshold 1); a seed landing is put at rest.
+       4 floating (0x100DDF40): v += (drag^2 x flow - friction x sqrt|v| x v) x dt, flow = the cell's net stored
+       outflow ((R - L) / 256, (U - D) / 256, 0x100293F0), position += v x dt (flat), back to rest when the fluid at
+       its cell (before the move) is shallower than the radius (the game then keeps the speed; the model drops it).
+    4. Seed state (0x10081060): at rest and can_root() (and no villager behaviour listing it, +0x190, not modelled):
+       not buried -> h -= 2 x radius / m_timeToActivateSeed x dt (0.2 / s); buried -> roots (unless the player's
+       cursor is over it: entity group 0x0B, 0x100C8430, not modelled).
+    So a seed rests on sand at least `size` thick for size / 0.2 s (water 15, fire 19, explosive 5) before it roots,
+    and one that rolls or drifts onto higher ground from a lower spot (a lake bed) is buried at once down to the rock."""
+    T = G['T']
+    rock, fsurf = surfaces if surfaces is not None else seed_surfaces(G)
+    x, y = seed_xy(t)
+    S = ground_at(T, x, y)
+    R = ground_at(rock, x, y)
+    h = t.get('bury_h')
+    if h is None:                                   # loaded from a save: back from the saved ratio; new: the ground
+        h = S - float(t.get('bury_ratio', 0.0)) * SEED_BURY_SIZE[kind]
+    if h > S and S > 0:
+        h = S
+    z = max(h, R)
+    size = SEED_BURY_SIZE[kind]
+    depth = max(S - z, 0.0)
+    ratio = depth / size
+    buried = depth > size
+    phys = int(t.get('phys', 1))
+    if phys == 4:                                   # floating with the flow
+        c, r = int(t['col']), int(t['row'])
+        low = abs(float(G['W'][r, c])) < SEED_RADIUS
+        F = G['F']
+        fx = (float(F[1, r, c]) - float(F[0, r, c])) / 256.0
+        fy = (float(F[2, r, c]) - float(F[3, r, c])) / 256.0
+        vx, vy = float(t.get('vx', 0.0)), float(t.get('vy', 0.0))
+        k = -SEED_FLUID_FRICTION * np.sqrt(max(np.sqrt(vx * vx + vy * vy), 1e-6))
+        vx += (SEED_FLUID_DRAG ** 2 * fx + k * vx) * dt
+        vy += (SEED_FLUID_DRAG ** 2 * fy + k * vy) * dt
+        x = min(max(x + vx * dt, cell_centre(33)), cell_centre(478))
+        y = min(max(y + vy * dt, cell_centre(33)), cell_centre(478))
+        t.update(x=x, y=y, col=int(256 + 2 * x / 3), row=int(256 + 2 * y / 3), vx=vx, vy=vy)
+        if low:
+            phys, t['vx'], t['vy'] = 1, 0.0, 0.0
+    elif phys != 1:                                 # rolling / moving / other: put at rest (not modelled)
+        phys = 1
+    elif ratio <= SEED_FLOAT_BURIED_MAX:
+        F_s = ground_at(fsurf, x, y)
+        if F_s > z and F_s - S > SEED_RADIUS:
+            phys, t['vx'], t['vy'] = 4, 0.0, 0.0
+    t.update(phys=phys, bury_h=h, bury_ratio=ratio, buried=buried)
+    if phys != 1 or not can_root():
+        return False
+    if not buried:
+        t['bury_h'] = h - 2 * SEED_RADIUS / SEED_TIME_TO_ACTIVATE * dt
+        return False
+    return True
+
+
+def fire_tree_seed_step(G, trees, dt=1 / 31, totems=(), stones=(), surfaces=None):
+    """Fire-tree seeds (state 1) as the seed state 0x10081060 runs them (seed_step: sinking into sand, floating,
+    rooting once buried; findings/water-lava-sim.md "Seeds: sinking, floating, rooting"). The other tests: the cell
+    test 0x1007EE60 (water <= 6, no lava; height and ground always pass for the fire tree) and no village / totem /
+    knowledge stone within the exclusion distance (0x10080430: 15 / 7 / 4 world units). The game then passes a brief
+    in-between state; the model turns it straight into a cycling tree (state 3) whose first active phase starts
+    after the 40 s idle, as seen live. totems: DustView's totem dicts (col, row, built); stones:
+    sav_sources.knowledge_stones dicts (col, row). In place; returns the ids that rooted."""
     rooted = []
-    if not FIRE_SEED_ROOTING:
+    if not FIRE_SEED_ROOTING or not any(t.get('state') == 1 for t in trees):
         return rooted
     W = G['W']
+    surfaces = surfaces if surfaces is not None else seed_surfaces(G)
     for t in trees:
         if t.get('state') != 1:
             continue
         t['clock'] = t.get('clock', 0.0) + dt
         cfg = dict(FIRE_TREE_SEED, **{k: t[k] for k in FIRE_TREE_SEED if k in t})
-        if t['clock'] < cfg['time_to_activate_seed'] or not _tree_cell_ok(W, dict(t, **cfg)):
-            continue
-        near = False
-        for o in totems:
-            d = np.hypot(float(o['col']) - t['col'], float(o['row']) - t['row']) * WORLD_PER_CELL
-            if d < cfg['exclusion_statue'] or (o.get('built') and d < cfg['exclusion_village']):
-                near = True
-                break
-        if near:
-            continue
-        t.update(state=3, clock=0.0, next=t.get('idle', 40.0), active=False, burst=False)
-        rooted.append(t.get('id'))
+
+        def can_root():
+            if not _tree_cell_ok(W, dict(t, **cfg)):
+                return False
+            for o in totems:
+                d = np.hypot(float(o['col']) - t['col'], float(o['row']) - t['row']) * WORLD_PER_CELL
+                if d < cfg['exclusion_statue'] or (o.get('built') and d < cfg['exclusion_village']):
+                    return False
+            return all(np.hypot(float(o['col']) - t['col'], float(o['row']) - t['row']) * WORLD_PER_CELL
+                       >= cfg['exclusion_stone'] for o in stones)
+        if seed_step(G, t, 'fire', dt, can_root, surfaces):
+            t.update(state=3, clock=0.0, next=t.get('idle', 40.0), active=False, burst=False)
+            rooted.append(t.get('id'))
     return rooted
 
 
@@ -538,22 +634,22 @@ def water_tree_step(G, trees, fire_trees=(), dt=1 / 31, rng=None, grid_danger=No
     blow_up_rejection_speed x dt for explosion_duration (5 s), then the tree is removed from `trees` and its seeds
     added (0x1007F4F0: nb_seeds + random 0..nb_seeds_random, each at a random angle and a random distance
     diffusion_radius_min..max world units = x 2/3 cells; seen live: one seed 2-3 cells away).
-    Seed (state 1, 0x10081060): roots once its clock reaches time_to_activate_seed (10 s) and its cell passes the
-    game's cell test (0x1007EE60: no lava, |fluid| <= water_threshold_max). APPROXIMATE: the game also needs the
-    seed to have come to rest and buried itself (drift physics and the shared bury rule not modelled, seeds stay
-    put) and has exclusion / entity checks not read, so a seed that stays a seed in the game (e.g. Waves 155840FC)
-    roots here. Growing (state 2, 0x10080990): time_to_grow_tree (15 s), then absorbing with an empty store.
+    Seed (state 1, 0x10081060): seed_step (sinks into sand at 0.2 / s, floats with the flow, roots once buried
+    deeper than its size 3, i.e. after 15 s at rest on sand at least 3 thick) with the cell test 0x1007EE60 (no
+    lava, |fluid| <= water_threshold_max 20; no exclusions for the water tree). Growing (state 2, 0x10080990):
+    time_to_grow_tree (15 s), then absorbing with an empty store.
     Trees are mutated in place; rng (numpy Generator) picks the seed positions."""
     out = []
     W, sed = G['W'], G['sed']
     rng = rng if rng is not None else np.random.default_rng()
     born, dead = [], []
+    surfaces = seed_surfaces(G) if any(t.get('state') == 'seed' for t in trees) else None
     for t in trees:
         t['poured'] = t['absorbed'] = 0.0
         st = t.get('state')
         if st == 'seed':
             t['clock'] = t.get('clock', 0.0) + dt
-            if t['clock'] >= t.get('time_to_activate_seed', 10.0) and _water_tree_cell_ok(W, t):
+            if seed_step(G, t, 'water', dt, lambda: _water_tree_cell_ok(W, t), surfaces):
                 t['state'], t['clock'] = 'growing', 0.0
             continue
         if st == 'growing':
@@ -612,11 +708,13 @@ def _water_tree_seeds(t, rng):
     for k in range(n):
         a = rng.uniform(0, 2 * np.pi)
         d = rng.uniform(t.get('diffusion_radius_min', 3.0), t.get('diffusion_radius_max', 4.0)) * 2 / 3
-        c = int(min(max(t['col'] + d * np.cos(a), 33), 478))
-        r = int(min(max(t['row'] + d * np.sin(a), 33), 478))
-        s = {k2: v for k2, v in t.items() if k2 not in ('address', 'blow_clock', 'danger_cell', 'bits', 'state_clock')}
-        s.update(id='%s.s%d' % (t['id'], k), col=c, row=r, state='seed', clock=0.0, stored=0.0, danger=False,
-                 poured=0.0, absorbed=0.0)
+        px, py = seed_xy(t)
+        x = min(max(px + d * 1.5 * np.cos(a), cell_centre(33)), cell_centre(478))
+        y = min(max(py + d * 1.5 * np.sin(a), cell_centre(33)), cell_centre(478))
+        s = {k2: v for k2, v in t.items() if k2 not in ('address', 'blow_clock', 'danger_cell', 'bits', 'state_clock',
+                                                         'bury_h', 'bury_ratio', 'buried', 'phys', 'vx', 'vy')}
+        s.update(id='%s.s%d' % (t['id'], k), x=x, y=y, col=int(256 + 2 * x / 3), row=int(256 + 2 * y / 3),
+                 state='seed', clock=0.0, stored=0.0, danger=False, poured=0.0, absorbed=0.0, phys=1, vx=0.0, vy=0.0)
         out.append(s)
     return out
 
@@ -944,17 +1042,19 @@ def bang_tree_step(G, trees, fire_trees=(), water_trees=(), dt=1 / 31, rng=None,
     (0x1007DC70): seeds are removed, rooted trees of any kind get the hit flag (fire / water trees have
     explosion_delay 0, so they go a frame later: a fire tree is removed after 1 s, a water tree after 5 s with its
     store, nothing poured; other entity kinds would be removed too, not modelled). The exploding tree is removed
-    after explosion_duration (1 s). Seeds root after time_to_activate_seed if the cell test passes (water and lava
-    <= 5; seed drift, rest and bury checks not modelled), grow for time_to_grow_tree (10 s), then are adults with
+    after explosion_duration (1 s). Seeds: seed_step (sink into sand, float, root once buried deeper than their size
+    1, i.e. 5 s at rest on sand at least 1 thick) with the cell test (water and lava <= 5; no exclusions); the
+    thrown seed's flight is not modelled. They grow for time_to_grow_tree (10 s), then are adults with
     no life time (-1 in every save). State 'ending' (4) trees are kept as they are (not modelled)."""
     rng = rng if rng is not None else np.random.default_rng()
     T = G['T']
     blasts, born, gone = [], [], []
+    surfaces = seed_surfaces(G) if any(t.get('state') == 'seed' for t in trees) else None
     for t in trees:
         st = t.get('state')
         t['clock'] = t.get('clock', 0.0) + dt
         if st == 'seed':
-            if t['clock'] >= t.get('time_to_activate_seed', 10.0) and _tree_cell_ok(G['W'], t):
+            if seed_step(G, t, 'bang', dt, lambda: _tree_cell_ok(G['W'], t), surfaces):
                 t['state'], t['clock'] = 'growing', 0.0
         elif st == 'growing':                     # a blast's hit flag stays: the tree goes off once grown (seen live)
             if t['clock'] >= t.get('time_to_grow_tree', 10.0):

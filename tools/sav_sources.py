@@ -248,6 +248,15 @@ def knowledge_stones(u):
 FIRE_TREE_TAG = b'\x28\x00\x00\x02'
 
 
+def seed_fields(u, i):
+    """The seed state's fields of a tree record in state 1 (all three tree kinds; offsets from the type word,
+    read 2026-12-24, findings/water-lava-sim.md "Seeds: sinking, floating, rooting"): +0xE8 the physics state
+    word (1 at rest, 4 floating, 2 / 3 moving; dustai 0x100DF320), +0x11C the buried ratio (depth below the
+    ground / the seed's size, tree +0x1E0), +0x128 the physics position, +0x140 / +0x144 its velocity (world
+    units per second). dustsim.seed_step takes these as phys / bury_ratio / vx / vy."""
+    return dict(phys=u32(u, i + 0xE8), bury_ratio=f32(u, i + 0x11C), vx=f32(u, i + 0x140), vy=f32(u, i + 0x144))
+
+
 def fire_trees(u):
     """Fire trees (Map 6, planted by the player) in a save, decoded 2026-11-27 from profile_01 MAP_05.SAV and
     checked against the same trees in the running game after loading it. Entity type 0x28000002, preceded by
@@ -268,6 +277,8 @@ def fire_trees(u):
                      col=int(256 + 2 * x / 3), row=int(256 + 2 * y / 3), x=x, y=y, z=z, state=state,
                      clock=f32(u, i + 0xD8), idle=40.0, active_time=20.0, size=10.0, rate=5.0)
             t['next'] = f32(u, i + 0xE4) if sizes[0] == 0x104 else 25.0
+            if sizes[0] == 0x174:
+                t.update(seed_fields(u, i))
             out.append(t)
         i = u.find(FIRE_TREE_TAG, i + 1)
     return out
@@ -303,6 +314,8 @@ def water_trees(u):
                      state='absorbing' if state == 3 else 'seed' if state == 1 else str(state),
                      clock=f32(u, i + 0xD8), stored=f32(u, i + 0xE8) if sizes[0] == 0x108 else 0.0, danger=False)
             t.update(WATER_TREE_SETTINGS)
+            if sizes[0] == 0x17C:
+                t.update(seed_fields(u, i))
             out.append(t)
         i = u.find(WATER_TREE_TAG, i + 1)
     return out
@@ -341,6 +354,8 @@ def bang_trees(u):
                 t.update(life_time=f32(u, i + 0xDC), danger_timer=f32(u, i + 0xE0),
                          danger=bool(u32(u, i + 0xE8) & 1))
             t.update(BANG_TREE_SETTINGS)
+            if sizes[0] == 0x178:
+                t.update(seed_fields(u, i))
             out.append(t)
         i = u.find(BANG_TREE_TAG, i + 1)
     return out

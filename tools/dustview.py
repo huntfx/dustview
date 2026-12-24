@@ -1271,7 +1271,8 @@ class ModelSource(Source):
                 dustsim.repulse_fluid(G, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
         if self.fire_trees:                      # fire trees: RemoveWater while active (after the sources, as the
             dustsim.fire_tree_wither_step(G, self.fire_trees, 1 / self.GAME_RATE)   # water > 6 / lava: wither -> seed
-            dustsim.fire_tree_seed_step(G, self.fire_trees, 1 / self.GAME_RATE, self.totems)   # seeds root (off)
+            dustsim.fire_tree_seed_step(G, self.fire_trees, 1 / self.GAME_RATE, self.totems,   # seeds sink, float,
+                                        self.stones)                                        # root (seed_step)
             trees = dustsim.fire_tree_entries(self.fire_trees, 1 / self.GAME_RATE)   # game's list orders them)
             if mods != 'off' and trees:
                 dustsim.apply_modifiers(G, trees, self.P)
