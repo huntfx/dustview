@@ -1410,13 +1410,23 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
     modifiers (village outposts; entries with col, row, radius, amount, f5). The 32-cell band
     outside the ring is kept unchanged. Not modelled: tides/waves, script changes, player powers.
     step_fn(G, P) replaces step() (e.g. the game's own DLL step; it must return fresh arrays). G is not changed."""
-    a, b = RING
     update_bury(G, sources, P)                         # the game's AI reads the state before the step (2026-12-04)
     G = dict(G, T=G['T'].copy(), soft=G['soft'].copy(), W=G['W'].copy(), sed=G['sed'].copy())
     set_border_ring(G, P)                              # on copies: G may be the state a viewer is drawing (the reset ring
     out = (step_fn or step)(G, P)                      # showed up as a fake 35-unit ring difference in compare mode)
     out['plants'] = G.get('plants')                    # erosion-blocking plants: kept until the caller updates them
-                                                       # fresh arrays: copy the old band into them
+    restore_band(out, G)                               # fresh arrays: copy the old band into them
+    apply_sources(out, sources, P, bury=False)
+    for e in repulsors:
+        repulse_fluid(out, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
+    return out
+
+
+def restore_band(out, G):
+    """Copy the fixed 32-cell band outside the processed area (everything outside rows / cols RING[0]..RING[1])
+    of T, soft, W, sed and F from G into out, in place (the step writes new values there; the game never
+    changes them). grid_gpu.restore_band is the GPU version."""
+    a, b = RING
     band = ((slice(0, a), slice(None)), (slice(b + 1, None), slice(None)),
             (slice(a, b + 1), slice(0, a)), (slice(a, b + 1), slice(b + 1, None)))
     for k in ('T', 'soft', 'W', 'sed'):
@@ -1424,10 +1434,6 @@ def tick(G, P, sources=(), repulsors=(), step_fn=None):
             out[k][sl] = G[k][sl]
     for ys, xs in band:
         out['F'][:, ys, xs] = G['F'][:, ys, xs]
-    apply_sources(out, sources, P, bury=False)
-    for e in repulsors:
-        repulse_fluid(out, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
-    return out
 
 
 def repulse_fluid(G, col, row, radius, amount, mode, skip=SKIP):

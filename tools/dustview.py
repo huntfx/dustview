@@ -973,6 +973,10 @@ class ModelSource(Source):
         self.G = dustsim.from_grid(grid)
         self.extra = grid                       # components 6/7 (vegetation, fire) are carried along
         self.tick = tick
+        self.g_tick = tick                       # the tick self.G shows (behind self.tick while the grid is on the GPU)
+        self._resident = None                    # resident_gpu.ResidentGrid while both GPU steps run (model thread)
+        self._res_counts = None                  # (tick, plant count, burning cells) from the GPU copy
+        self._published_at = 0.0
         self.label = label
         self.running = True
         self.paused = False
@@ -1005,9 +1009,13 @@ class ModelSource(Source):
     step_req = 0                                 # ticks to run while paused (key N / Step button)
 
     def _loop(self):
+        self._model_thread = threading.get_ident()
         try:
             self._run_loop()
         finally:
+            if self._resident is not None:
+                self._resident.close()
+                self._resident = None
             if self.helper is not None:
                 self.helper.close()
                 self.helper, self._helper_image, self._helper_holds = None, None, None
@@ -1016,6 +1024,7 @@ class ModelSource(Source):
         due = time.perf_counter()
         while self.running:
             self._apply_edits()
+            self._sync_resident()                    # grid onto / off the GPU as the Model tab's choices change
             if self.paused and not self.step_req:
                 time.sleep(0.01); due = time.perf_counter(); continue
             speed = self.speed                       # read once: the UI thread can change it meanwhile
@@ -1030,7 +1039,7 @@ class ModelSource(Source):
             level = self.static_sources
             waves = WAVE_STEP == 'model'
             if sch is not None:
-                sch.tick(1 / 31, ground=self.G['T'])
+                sch.tick(1 / 31, ground=self._cur()[0]['T'])
                 if getattr(sch, 'repel_power_given', 0) != self.__dict__.get('_repel_given', 0):
                     self._give_repel_power()         # Story 13's GiveRepelPower: both songs on every totem
                 level = sch.sources()                # fresh dicts: 'activity' (burial) is set by the tick,
@@ -1040,6 +1049,7 @@ class ModelSource(Source):
                 self.P['BorderWaterSurfaceHeight'] = self.sea_level
             srcs, off = self._compose(level)         # minus removed / switched-off ones, plus placed ones
             G_before = self.G                        # the vegetation step reads this (game job order, below)
+            R = self._resident                       # grid kept on the GPU (resident_gpu): G is its host copy
             G = self._fluid_tick(srcs)
             if self.fire_trees and (self._burst_queue or any(t.get('burst') for t in self.fire_trees)):
                 self._tree_bursts()                  # fire trees ending their burning phase light their neighbours
@@ -1056,7 +1066,7 @@ class ModelSource(Source):
             # the game queues its water jobs and the vegetation job side by side, both reading the grid from
             # before the step (GalileoSimulatorWater.dll UpdateSimulatorAndDisplay; findings/vegetation-fire-layers.md
             # "Job order"): so the plants see the ground / water of G_before, not this tick's
-            extra = self._vegetation_tick(G_before)
+            extra = self._vegetation_resident(R) if R is not None else self._vegetation_tick(G_before)
             if self.plantings:                   # villages founded in the model plant their disc ring by ring
                 extra = self._village_planting(G, extra)
             if CREATURE_STEP != 'off':           # worms and planters: arrivals from the script, then one AI update
@@ -1070,13 +1080,19 @@ class ModelSource(Source):
                         extra = extra.copy()
                     for c, r in bare:
                         dustsim.tree_cell_clear(extra[6], extra[7], c, r)
+            if R is not None:
+                R.finish()                           # creature digs / painted plants up; next becomes this
             with self.lock:
-                self.G, self.tick, self.sources = G, self.tick + 1, srcs
+                self.tick, self.sources = self.tick + 1, srcs
+                if R is None:
+                    self.G, self.g_tick = G, self.tick
+                    if extra is not None:
+                        self.extra = extra
                 self.level_sources, self.off_sources = level, off
-                if extra is not None:
-                    self.extra = extra
                 now = time.time()
                 self.times = [t for t in self.times if now - t < 3] + [now]
+            if R is not None and (self.paused or time.perf_counter() - self._published_at >= RESIDENT_PUBLISH):
+                self._publish_resident()             # fresh copies for the window, at most ~40 a second
 
     def edit(self, fn):
         """Queue fn(G) (in-place change of the state dict); the model thread applies it before its next
@@ -1253,9 +1269,9 @@ class ModelSource(Source):
         if VILLAGE_REPEL_RULE:                   # villages repel only while threatened (10 s episodes, pulses)
             vr = self.__dict__.setdefault('village_repels', dustsim.VillageRepels(self.GAME_RATE))
             vr.forced = self.schedule.forced_songs() if self.schedule is not None else set()
-            ex = getattr(self, 'extra', None)    # grid component 6: burning plants for the lava song
-            reps = vr.entries(self.G, reps, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
-            vr.warnings(self.G, self.totems, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
+            G0, ex = self._cur()                 # grid component 6: burning plants for the lava song
+            reps = vr.entries(G0, reps, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
+            vr.warnings(G0, self.totems, self.tick, ex[6] if ex is not None and len(ex) > 6 else None)
                                                  # t['warning'] for the script's CountVillageWarnings (Story 6)
         self.last_repels = (self.tick + 1, reps)     # for the beat indicator (App.draw_beat)
         peaks = [e for e in reps if e.get('amount', 1) > 1.5]
@@ -1263,8 +1279,12 @@ class ModelSource(Source):
             ev = self.__dict__.setdefault('peak_events', [])
             ev.append((time.time(), self.tick + 1, peaks))
             del ev[:-20]
-        dustsim.update_bury(self.G, srcs, self.P)   # bury rule on the state before the step, as the game (2026-12-04)
-        if fluid == 'off':                       # fresh arrays: published frames keep the old ones
+        R = self._resident
+        dustsim.update_bury(self._cur()[0], srcs, self.P)   # bury rule on the state before the step, as the game (2026-12-04)
+        if R is not None:                        # the grid stays on the GPU: G is its host copy (always the same
+            G = R.step(self.P)                   # dict, so the helper's "holds this state" test cannot be trusted)
+            self._helper_holds = None
+        elif fluid == 'off':                     # fresh arrays: published frames keep the old ones
             G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}
         else:
             ex = getattr(self, 'extra', None)    # plants as they are now: types 9 / 10 block erosion and slumping
@@ -1276,6 +1296,7 @@ class ModelSource(Source):
             dustsim.apply_sources(G, srcs, self.P, bury=False)
             for e in reps:
                 dustsim.repulse_fluid(G, e['col'], e['row'], e['radius'], e['amount'], e['f5'])
+        ex_now = self._cur()[1]                  # this tick's plants (before the plant step)
         if self.fire_trees:                      # fire trees: RemoveWater while active (after the sources, as the
             dustsim.fire_tree_wither_step(G, self.fire_trees, 1 / self.GAME_RATE)   # water > 6 / lava: wither -> seed
             dustsim.fire_tree_seed_step(G, self.fire_trees, 1 / self.GAME_RATE, self.totems,   # seeds sink, float,
@@ -1285,7 +1306,7 @@ class ModelSource(Source):
                 dustsim.apply_modifiers(G, trees, self.P)
                 self._helper_holds = None        # G changed after the helper's copy
         if self.water_trees and mods != 'off':   # water trees: absorption straight into the grid, pours as springs
-            ex = getattr(self, 'extra', None)    # burning plants / lava near a tree: danger (grid sensor)
+            ex = ex_now                          # burning plants / lava near a tree: danger (grid sensor)
             pours = dustsim.water_tree_step(G, self.water_trees, self.fire_trees, 1 / self.GAME_RATE,
                                             grid_danger=dustsim.bang_fire_danger(
                                                 ex[6] if ex is not None and len(ex) > 6 else None, 'danger_radius'))
@@ -1293,7 +1314,7 @@ class ModelSource(Source):
                 dustsim.apply_modifiers(G, pours, self.P)
             self._helper_holds = None
         if self.bang_trees and mods != 'off':    # explosive trees: craters written straight into the ground
-            ex = getattr(self, 'extra', None)    # plants: burning cells near a tree set it off (grid sensor)
+            ex = ex_now                          # plants: burning cells near a tree set it off (grid sensor)
             fire = dustsim.bang_fire_danger(ex[6] if ex is not None and len(ex) > 6 else None)   # + lava cells
             b = dustsim.bang_tree_step(G, self.bang_trees, self.fire_trees, self.water_trees, 1 / self.GAME_RATE,
                                        grid_danger=fire)
@@ -1317,7 +1338,9 @@ class ModelSource(Source):
             if not Pa[46]:                       # WaterEnergy: the default parameters have 0, the game 8
                 Pa[46] = dustsim.WATER_ENERGY
             R.modify(calls, Pa)
-            G.update(dustsim.from_grid(R.get(range(6), out=np.zeros((8, N, N), np.uint32))))
+            got = dustsim.from_grid(R.get(range(6), out=np.zeros((8, N, N), np.uint32)))
+            for k in ('T', 'soft', 'W', 'sed', 'F'):     # in place: G may be the GPU grid's host copy
+                G[k][...] = got[k]
             self._helper_holds = G
         except Exception as e:
             print('game modifiers not available, using the model:', e, flush=True)
@@ -1341,7 +1364,7 @@ class ModelSource(Source):
                 for c in calls:
                     R.brush(*c.dll_args())
                 got = R.get((0, 1))
-                G['T'], G['soft'] = got[0].view(np.float32).copy(), got[1].view(np.float32).copy()
+                G['T'][...], G['soft'][...] = got[0].view(np.float32), got[1].view(np.float32)   # in place (GPU host copy)
                 self._helper_holds = G               # the helper's grid is G again
                 return
             except Exception as e:
@@ -1389,8 +1412,9 @@ class ModelSource(Source):
         plants = VEGETATION_STEP if not (VEGETATION_STEP == 'game' and self.helper_failed) else 'off (game step failed)'
         terra = TERRAFORM_STEP if not (TERRAFORM_STEP == 'game' and (self.helper_failed or self.brush_failed)) else 'model (game brush failed)'
         lab = lambda v: STEP_LABELS.get(v, v)
-        return 'water/lava/sand: %s, sources/repels: %s, waves: %s, terraforming: %s, plants: %s, worms: %s, villages: %s' % (
-            lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants), lab(CREATURE_STEP), lab(VILLAGE_STEP))
+        return 'water/lava/sand: %s, sources/repels: %s, waves: %s, terraforming: %s, plants: %s, worms: %s, villages: %s%s' % (
+            lab(fluid), lab(mods), lab(WAVE_STEP), lab(terra), lab(plants), lab(CREATURE_STEP), lab(VILLAGE_STEP),
+            ' (grid kept on the GPU)' if getattr(self, '_resident', None) is not None else '')
 
     def _vegetation_tick(self, G):
         """One step of the game's own vegetation / fire job on the state before this tick's water step (ground,
@@ -1432,6 +1456,11 @@ class ModelSource(Source):
         if not due:
             return
         block = vegsim.ganja_block(vegsim.level_set(getattr(self, 'level_name', '') or ''))
+        if self._resident is not None:           # the GPU grid's host copy: this tick's plants, edited in place
+            H = self._resident.M_extra
+            for c, r in due:
+                dustsim.tree_fire_burst(H[6], H[7], c, r, block)
+            return
         ex = self.extra.copy()
         for c, r in due:
             dustsim.tree_fire_burst(ex[6], ex[7], c, r, block)
@@ -1459,6 +1488,60 @@ class ModelSource(Source):
         out[6], out[7] = c6, c7
         return out
 
+    def _vegetation_resident(self, R):
+        """The plant step on the GPU grid (resident_gpu.ResidentGrid.plants: this tick's fluid up, the step on the
+        state from before the water step, new plants down); returns the host copy's 8-component grid (plants in
+        6 / 7), which the rest of the tick edits in place."""
+        import vegsim
+        name = getattr(self, 'level_name', '') or ''
+        if self._veg_consts is None or self._veg_consts[0] != name:
+            self._veg_consts = (name, vegsim.ganja_block(vegsim.level_set(name)), vegsim.propagate_table())
+        _, block, prop = self._veg_consts
+        return R.plants(block, prop, on=VEGETATION_STEP == 'gpu')
+
+    # ---- the grid kept on the GPU (GPU phase 2, tools/resident_gpu.py; docs/dustview-performance.md)
+    def _resident_wanted(self):
+        return RESIDENT_GPU and FLUID_STEP == 'gpu' and VEGETATION_STEP in ('gpu', 'off') and not gpu_status()
+
+    def _sync_resident(self):
+        """Put the grid onto the GPU when both GPU steps (or GPU water, plants off) are chosen, and take it back
+        when not (model thread; also while paused)."""
+        want = self._resident_wanted()
+        if want and self._resident is None:
+            import resident_gpu
+            R = resident_gpu.ResidentGrid(N)
+            R.load(self.G, self.extra)
+            self._resident, self._res_counts = R, None
+            print('grid kept on the GPU', flush=True)
+        elif not want and self._resident is not None:
+            self._publish_resident()             # self.G / self.extra = the GPU grid's latest state
+            self._resident.close()
+            self._resident, self._res_counts = None, None
+            print('grid back on the CPU', flush=True)
+
+    def _publish_resident(self):
+        G, extra = self._resident.publish()
+        with self.lock:
+            self.G, self.extra, self.g_tick = G, extra, self.tick
+        self._published_at = time.perf_counter()
+
+    def _cur(self):
+        """(state dict, 8-component grid with the plants) the model thread works on: the GPU grid's host copy
+        while the grid is on the GPU, else self.G / self.extra."""
+        R = self._resident
+        return (R.M, R.M_extra) if R is not None else (self.G, self.extra)
+
+    def _resident_counts(self):
+        """(plant count, burning cells) from the GPU grid (grid_gpu.vegetation_counts), worked out once per tick
+        in the model thread; other threads get the last one (None before the first)."""
+        R, c = self._resident, self._res_counts
+        if R is None:
+            return None
+        if threading.get_ident() == getattr(self, '_model_thread', None) and (c is None or c[0] != self.tick):
+            n, f = R.counts()
+            c = self._res_counts = (self.tick, n, f)
+        return c[1:] if c is not None else None
+
     def _apply_edits(self):
         with self.lock:
             todo, self.pending = self.pending, []
@@ -1466,6 +1549,9 @@ class ModelSource(Source):
             both_todo, self.pending_both = getattr(self, 'pending_both', []), []
         if not todo and not plant_todo and not both_todo:
             return
+        R = self._resident
+        if R is not None:                        # edits work on the published state: bring it up to date first
+            self._publish_resident()
         G = self.G
         if todo or both_todo:
             G = {k: (v.copy() if v is not None else None) for k, v in self.G.items()}   # a copy: read() may be converting the old state
@@ -1481,6 +1567,9 @@ class ModelSource(Source):
             fn(G, ex if has_plants else None)
         with self.lock:
             self.G, self.extra, self.edits = G, ex, self.edits + 1
+        if R is not None:                        # and back onto the GPU
+            R.load(G, ex)
+            self._res_counts = None
 
     def ticks_per_second(self):
         times = self.times
@@ -1488,9 +1577,9 @@ class ModelSource(Source):
 
     def read(self):
         with self.lock:
-            if self.published == (self.tick, self.edits):
+            if self.published == (self.g_tick, self.edits):
                 return None
-            self.published, G, t = (self.tick, self.edits), self.G, self.tick
+            self.published, G, t = (self.g_tick, self.edits), self.G, self.g_tick
         return Frame(t, state_to_grid(G, self.extra), self.params, self.sources, self.name)
 
     def status(self):
@@ -1550,6 +1639,9 @@ class ModelSource(Source):
         """True if any plant burns (grid component 6 bit 0x40, as dustsim.VillageRepels' fire test); None
         without plant layers. The level script asks several times a tick; the plants change once a tick
         (self.extra is replaced), so the answer is kept until they do."""
+        c = self._resident_counts()
+        if c is not None:
+            return c[1] > 0
         ex = self.extra
         if ex is None or len(ex) <= 6:
             return None
@@ -1635,13 +1727,16 @@ class ModelSource(Source):
         hit = cache.get(key)
         if hit is not None and self.tick - hit[0] < 31:
             return hit[1]
-        v = script_conditions.villager_path_clear(self.G, start, end)
+        v = script_conditions.villager_path_clear(self._cur()[0], start, end)
         cache[key] = (self.tick, v)
         return v
 
     def _plant_count(self, t=None):
         """The level script's plant cover: type 1 + type 13 cells (creatures.plant_count), kept until the plant
         layers change (the script asks several times a tick)."""
+        c = self._resident_counts()
+        if c is not None:
+            return c[0]
         ex = self.extra
         if ex is None or len(ex) <= 6:
             return 0
@@ -2367,6 +2462,10 @@ TERRAFORM_STEP = 'game'       # the level script's TerraForming brushes: 'off' |
 VEGETATION_STEP = 'model'     # 'off' | 'game' (the game's own vegetation / fire step via the helper) | 'model'
                               # (ganja_step / ganja_step_nb, our re-implementation, exact against the DLL) | 'gpu'
                               # (the same as CUDA kernels, tools/ganja_gpu.py, bit-identical to 'model')
+RESIDENT_GPU = os.environ.get('DUSTVIEW_RESIDENT', '1') != '0'   # with GPU water + GPU (or no) plants: keep the grid
+                              # on the GPU between ticks (tools/resident_gpu.py); DUSTVIEW_RESIDENT=0 = phase 1
+                              # (each GPU step copies the grid up and back every tick)
+RESIDENT_PUBLISH = 1 / 40     # seconds between fresh copies of the GPU grid for the window
 CREATURE_STEP = 'model'       # worms (destroyers) and planters: 'off' | 'model' (tools/creatures.py: the script's
                               # SpawnAnimal once the plant count is reached, animals from saves / the live game,
                               # walking, digging / planting, breeding under the cap of 10, death; walk approximate;

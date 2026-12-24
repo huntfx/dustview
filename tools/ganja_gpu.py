@@ -249,19 +249,28 @@ if cuda is not None:
 BLOCK = (32, 8)
 
 
-class _Buffers:
-    """Device arrays for one grid size, allocated once and reused every tick."""
+class Scratch:
+    """The step's in-between device arrays and tables for one grid size, owned by one caller: step_device with
+    an own Scratch needs no lock (resident_gpu keeps one per DustView model)."""
 
     def __init__(self, N):
+        e = lambda dt: cuda.device_array((N, N), dt)
+        self.b0w, self.wq, self.fin = e(np.int32), e(np.int32), e(np.int32)
+        self.sok = e(np.bool_)
+        self.tab = self.prop = self.rcp = None
+        self.key = None
+
+
+class _Buffers(Scratch):
+    """Device arrays for one grid size, allocated once and reused every tick (phase 1: step_arrays)."""
+
+    def __init__(self, N):
+        Scratch.__init__(self, N)
         e = lambda dt: cuda.device_array((N, N), dt)
         self.stream = cuda.stream()
         self.c6, self.c7 = e(np.uint32), e(np.uint32)
         self.T, self.So, self.W = e(f32), e(f32), e(f32)
-        self.b0w, self.wq, self.fin = e(np.int32), e(np.int32), e(np.int32)
-        self.sok = e(np.bool_)
         self.c6n, self.c7n = e(np.uint32), e(np.uint32)
-        self.tab = self.prop = self.rcp = None
-        self.key = None
         self.h_u = [cuda.pinned_array((N, N), np.uint32) for _ in range(2)]
         self.h_f = [cuda.pinned_array((N, N), f32) for _ in range(3)]
         self.h_out = [cuda.pinned_array((N, N), np.uint32) for _ in range(2)]
@@ -290,11 +299,12 @@ def _tables(b, block, propagate):
 
 
 def step_device(c6, c7, T, So, W, block, propagate, soft_min=10, default_growing=1, fire_progress=10,
-                burned_time=246, out=None, stream=0):
+                burned_time=246, out=None, stream=0, scratch=None):
     """One step on device arrays (c6 / c7 uint32, T / So / W float32, N x N); returns device (c6n, c7n)
-    (out's arrays when given; must not be c6 / c7). Queued on stream, not synchronised."""
+    (out's arrays when given; must not be c6 / c7). Queued on stream, not synchronised. With scratch (a
+    Scratch the caller owns) no shared module buffers are touched; then out is required."""
     N = c6.shape[0]
-    b = _buffers(N)
+    b = scratch if scratch is not None else _buffers(N)
     _tables(b, block, propagate)
     c6n, c7n = out if out is not None else (b.c6n, b.c7n)
     grid2 = ((N + BLOCK[0] - 1) // BLOCK[0], (N + BLOCK[1] - 1) // BLOCK[1])

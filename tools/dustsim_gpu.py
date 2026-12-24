@@ -1,7 +1,8 @@
 """GPU (CUDA) version of the water / lava / sand step: the same rules as dustsim_nb._step, one CUDA kernel per
 pass, via numba-cuda. Drop-in for dustsim.step: step(G, P) takes and returns the same dict.
 
-Phase 1 (2026-12-11): only the step runs on the GPU. The grid is copied up and back every tick, so everything
+step_device() runs the step on device arrays with a caller-owned Scratch (GPU phase 2: resident_gpu keeps the grid
+on the GPU between ticks). Phase 1 (2026-12-11, step()): only the step runs on the GPU. The grid is copied up and back every tick, so everything
 outside the step (border ring, springs / vents / drains, village repels, edges, plants) stays on the CPU and
 unchanged. Passes:
   A  per cell: erosion / deposit, lava cooling / solidifying            (kernel _pass_a)
@@ -240,21 +241,48 @@ if cuda is not None:
             bC3 = cc
 
 
-class _Buffers:
-    """Device arrays for one grid shape, allocated once and reused every tick."""
+class Scratch:
+    """The step's in-between device arrays for one grid shape (passes A-C), owned by one caller: step_device
+    with an own Scratch needs no lock (grid_gpu / resident_gpu keep one per DustView model)."""
 
     def __init__(self, N, M):
         e = lambda dt=f32: cuda.device_array((N, M), dt)
         self.shape = (N, M)
+        self.T1, self.So1, self.H1, self.Sd1, self.Tm1 = e(), e(), e(), e(), e()
+        self.lava1 = e(np.bool_)
+        self.Sd2, self.ratio2, self.outs, self.rem = e(), e(), e(), e()
+        self.Sn, self.lv0, self.wv0, self.num0, self.fD, self.lin0 = e(), e(), e(), e(), e(), e()
+
+
+def step_device(T0, So0, W0, sed0, F, plants, blocking, c, T2, So2, Wn, C3, Fq, scratch, stream=0):
+    """One step on device arrays, queued on stream (not synchronised): inputs T0 / So0 / W0 / sed0 (float32),
+    F (4 x N x M int32 outflows), plants (uint32 component 6, erosion blocking), blocking (16 uint8 per plant
+    type), c (dustsim_nb.constants); outputs T2 / So2 / Wn / C3 (float32) and Fq (int32 outflows), which must
+    not be the inputs. The fixed band and the border ring are the caller's (grid_gpu)."""
+    b = scratch
+    N, M = T0.shape
+    grid2 = ((M + BLOCK[0] - 1) // BLOCK[0], (N + BLOCK[1] - 1) // BLOCK[1])
+    _pass_a[grid2, BLOCK, stream](T0, So0, W0, sed0, F, plants, blocking, c,
+                                  b.T1, b.So1, b.H1, b.Sd1, b.Tm1, b.lava1)
+    _pass_b[grid2, BLOCK, stream](b.T1, b.So1, b.H1, b.Sd1, b.Tm1, b.lava1, F, plants, blocking, c,
+                                  Fq, T2, So2, b.Sd2, b.ratio2, b.outs, b.rem)
+    _pass_c[grid2, BLOCK, stream](Fq, b.lava1, b.Tm1, b.ratio2, b.Sd2, b.outs, b.rem,
+                                  b.Sn, b.lv0, b.wv0, b.num0, b.fD, b.lin0)
+    _pass_d[(M + 63) // 64, 64, stream](b.fD, b.lv0, b.lin0, b.wv0, b.num0, b.lava1, b.Sn, c, T2, Wn, C3)
+
+
+class _Buffers(Scratch):
+    """Device arrays for one grid shape, allocated once and reused every tick (phase 1: step())."""
+
+    def __init__(self, N, M):
+        Scratch.__init__(self, N, M)
+        e = lambda dt=f32: cuda.device_array((N, M), dt)
         self.stream = cuda.stream()
         self.T0, self.So0, self.W0, self.sed0 = e(), e(), e(), e()
         self.F = cuda.device_array((4, N, M), np.int32)
         self.plants = e(np.uint32)
-        self.T1, self.So1, self.H1, self.Sd1, self.Tm1 = e(), e(), e(), e(), e()
-        self.lava1 = e(np.bool_)
         self.Fq = cuda.device_array((4, N, M), np.int32)
-        self.T2, self.So2, self.Sd2, self.ratio2, self.outs, self.rem = e(), e(), e(), e(), e(), e()
-        self.Sn, self.lv0, self.wv0, self.num0, self.fD, self.lin0 = e(), e(), e(), e(), e(), e()
+        self.T2, self.So2 = e(), e()
         self.Wn, self.C3 = e(), e()
         self.blocking = cuda.to_device(np.zeros(16, np.uint8))
         self.c = cuda.to_device(np.zeros(_nb.NCONST, f32))
@@ -314,14 +342,7 @@ def _step(G, P):
         b.plants.copy_to_device(b.h_pl, stream=s)
         b.plants_key = None
 
-    grid2 = ((M + BLOCK[0] - 1) // BLOCK[0], (N + BLOCK[1] - 1) // BLOCK[1])
-    _pass_a[grid2, BLOCK, s](b.T0, b.So0, b.W0, b.sed0, b.F, b.plants, b.blocking, b.c,
-                             b.T1, b.So1, b.H1, b.Sd1, b.Tm1, b.lava1)
-    _pass_b[grid2, BLOCK, s](b.T1, b.So1, b.H1, b.Sd1, b.Tm1, b.lava1, b.F, b.plants, b.blocking, b.c,
-                             b.Fq, b.T2, b.So2, b.Sd2, b.ratio2, b.outs, b.rem)
-    _pass_c[grid2, BLOCK, s](b.Fq, b.lava1, b.Tm1, b.ratio2, b.Sd2, b.outs, b.rem,
-                             b.Sn, b.lv0, b.wv0, b.num0, b.fD, b.lin0)
-    _pass_d[(M + 63) // 64, 64, s](b.fD, b.lv0, b.lin0, b.wv0, b.num0, b.lava1, b.Sn, b.c, b.T2, b.Wn, b.C3)
+    step_device(b.T0, b.So0, b.W0, b.sed0, b.F, b.plants, b.blocking, b.c, b.T2, b.So2, b.Wn, b.C3, b.Fq, b, s)
 
     for h, d in zip(b.h_out, (b.T2, b.So2, b.Wn, b.C3)):
         d.copy_to_host(h, stream=s)
